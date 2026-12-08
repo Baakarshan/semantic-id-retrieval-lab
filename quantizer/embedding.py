@@ -1,5 +1,6 @@
 """Frozen Qwen last-token pooling with disjoint rank shards and atomic reusable chunks."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -12,6 +13,35 @@ from transformers import AutoModel,AutoTokenizer
 from prepare import atomic
 
 ROOT=Path('work/embedding')
+
+def tokenize_shard(tokenizer, texts, world):
+    chunks=[texts[start:start+32] for start in range(0,len(texts),32)]
+    if not chunks:
+        return [], {'workers':0,'trials':[]}
+    def encode(chunk):
+        return tokenizer(chunk,truncation=True,max_length=512)['input_ids']
+    def run(parts,workers):
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            return [row for rows in executor.map(encode,parts) for row in rows]
+    probe=chunks[:32]
+    reference=run(probe,1)
+    available=len(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else (os.cpu_count() or 1)
+    cap=min(len(probe),max(1,available//world))
+    trials=[]
+    for workers in (1,2,4,8):
+        if workers>cap:
+            break
+        timings=[]
+        for _ in range(2):
+            begin=time.monotonic()
+            values=run(probe,workers)
+            timings.append(time.monotonic()-begin)
+            if values!=reference:
+                raise ValueError('Tokenizer disagrees across CPU thread counts')
+        trials.append(dict(workers=workers,items_s=len(reference)/float(np.median(timings))))
+    fastest=max(trials,key=lambda row:row['items_s'])['workers']
+    return reference+run(chunks[len(probe):],fastest),dict(workers=fastest,trials=trials)
+
 def write_npz(p,**arrays):
     p.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
@@ -27,10 +57,20 @@ def embed(rank,world,smoke):
     group=list(range(rank,len(items),world))
     model_path=Path('work/assets/embedding')
     tok=AutoTokenizer.from_pretrained(model_path,padding_side='left',local_files_only=True)
+    if not group:return
+    texts=[(items[i]['title']+' '+items[i]['description']).strip() for i in group]
+    tokens,token_policy=tokenize_shard(tok,texts,world)
+    token_ids=dict(zip(group,tokens))
+    check=group[:min(32,len(group))]
+    old=tok(texts[:len(check)],padding=True,truncation=True,max_length=512,return_tensors='pt')
+    def padded(ids):
+        return tok.pad({'input_ids':[token_ids[i] for i in ids]},padding=True,return_tensors='pt')
+    new=padded(check)
+    if set(new)!=set(old) or any(not torch.equal(new[k],old[k]) for k in old):
+        raise ValueError('Batched CPU tokenization changed model inputs')
     lm=AutoModel.from_pretrained(model_path,dtype=torch.bfloat16,attn_implementation='sdpa',local_files_only=True).cuda().eval()
     def forward(ids):
-        txt=[(items[i]['title']+' '+items[i]['description']).strip() for i in ids]
-        inp=tok(txt,padding=True,truncation=True,max_length=512,return_tensors='pt').to('cuda')
+        inp=padded(ids).to('cuda')
         h=lm(**inp,use_cache=False).last_hidden_state[:,-1,:].float()
         return torch.nn.functional.normalize(h,dim=1).cpu().numpy()
     # Warm memory paths before measuring throughput on identical chronological-independent rows.
@@ -49,7 +89,7 @@ def embed(rank,world,smoke):
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache();break
     batch=max((r for r in trials if r['min_cos']>=.999),key=lambda r:r['items_s'])['size']
-    atomic(mode/f'rank-{rank}-policy.json',dict(trials=trials,batch=batch))
+    atomic(mode/f'rank-{rank}-policy.json',dict(trials=trials,batch=batch,tokenizer_cpu=token_policy))
     signature=hashlib.sha256((Path('work/data/complete.json').read_text()+Path('configs/hub-lock.json').read_text()).encode()).hexdigest()
     for j in range(0,len(group),128):
         ids=group[j:j+128]
