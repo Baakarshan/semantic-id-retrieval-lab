@@ -38,7 +38,7 @@ for arm in sft sft-nrl grpo anchor; do
   if [[ "$arm" == grpo || "$arm" == anchor ]]; then seeds=(42 2024 2025); fi
   for seed in "${seeds[@]}"; do
     run "$arm-$seed" "$py" -m torch.distributed.run --standalone --nproc-per-node=2 --module recstudy.train "$arm" "$seed"
-    run "eval-$arm-$seed" "$py" -m torch.distributed.run --standalone --nproc-per-node=2 --module recstudy.evaluate "$arm" "$seed"
+    run "eval-$arm-$seed" "$py" -m recstudy.parallel_evaluate "$arm" "$seed"
     "$py" -m recstudy.ledger
   done
 done
