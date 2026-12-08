@@ -15,10 +15,23 @@ run() {
   { date -u; git rev-parse HEAD; printf '%q ' "$@"; printf '\n'; } >> "logs/$label.log"
   "$@" 2>&1 | tee -a "logs/$label.log"
 }
-for arm in sft sft-nrl grpo anchor; do
-  run "smoke-$arm" env CUDA_VISIBLE_DEVICES=0 "$py" -m recstudy.train "$arm" 42 --smoke
-  run "smoke-eval-$arm" env CUDA_VISIBLE_DEVICES=0 "$py" -m recstudy.evaluate "$arm" 42 --smoke
-done
+smoke_arm() {
+  local arm=$1 card=$2
+  export CUDA_VISIBLE_DEVICES="$card"
+  export SID_PROGRESS="work/smoke-trials/$arm-progress.json"
+  run "smoke-$arm" "$py" -m recstudy.train "$arm" 42 --smoke
+  run "smoke-eval-$arm" "$py" -m recstudy.evaluate "$arm" 42 --smoke
+}
+smoke_pair() {
+  local first second status=0
+  smoke_arm "$1" 0 & first=$!
+  smoke_arm "$2" 1 & second=$!
+  wait "$first" || status=$?
+  wait "$second" || status=$?
+  return "$status"
+}
+smoke_pair sft sft-nrl
+smoke_pair grpo anchor
 run verify-smoke "$py" -m recstudy.smoke
 for arm in sft sft-nrl grpo anchor; do
   seeds=(42)

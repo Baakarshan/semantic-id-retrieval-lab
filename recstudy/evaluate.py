@@ -36,7 +36,8 @@ def evaluate(arm,seed,smoke):
     sync()
     lm,tok=setup(folder/"weights",arm);lm.eval()
     data=Corpus(tok,arm);trie=Trie(data.paths,tok.eos_token_id)
-    split=data.queries["test"]
+    split_name="valid" if smoke else "test"
+    split=data.queries[split_name]
     if smoke:split=split[:min(4,len(split))]
     # Tune parent-node chunking only on native validation requests. All catalogue items must retain their ranks.
     tune=folder/f"chunk-{rank()}.json"
@@ -90,7 +91,7 @@ def evaluate(arm,seed,smoke):
              exact={**{f"hit{k}":float(np.mean(pos<=k)) for k in KS},"ndcg10":ndcg(pos,10)},
              beam50={**{f"hr{k}":float(np.mean(bp<=k)) for k in (5,10,20)},
                      **{f"ndcg{k}":ndcg(bp,k) for k in (5,10,20)}},
-             training=train,full_catalogue=len(data.paths),input_sha256=fingerprint(arm),complete=True)
+             training=train,split=split_name,full_catalogue=len(data.paths),input_sha256=fingerprint(arm),complete=True)
         if result["cc"]!=0:raise ValueError("Illegal decoded catalogue item")
         write(folder/"evaluation.json",result)
     sync()

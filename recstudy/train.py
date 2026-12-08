@@ -147,14 +147,14 @@ def choose_microbatch(policy,examples,folder,batch):
     path=folder/"sft-microbatch.json"
     if path.exists():
         return read(path)["microbatch"]
-    width=min(8,batch//world())
+    width=batch//world()
     sample=(examples.longest(width) if hasattr(examples,'longest') else
             sorted(examples,key=lambda row:(len(row[0])+len(row[1]),len(row[1])),reverse=True)[:width])
     if len(sample)<width:sample=(sample*width)[:width]
     results=[]
     reserve=sum(p.numel()*p.element_size() for p in policy.parameters())*(2+int(world()>1))
     policy.train()
-    for micro in [value for value in (1,2,4,8) if value<=width]:
+    for micro in [value for value in (1,2,4,8,16,32,64) if value<=width]:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
@@ -215,11 +215,11 @@ def train(arm,seed,smoke):
         raise ValueError("Trie exceeds rollout token limit")
     examples=data.sft_examples() if sft else recent_requests(data.queries["train"])
     training_window=None if sft else dict(count=len(examples),first=examples[0]["timestamp"],last=examples[-1]["timestamp"])
-    val=[(data.prompt(r),data.paths[r["item"]]) for r in data.queries["valid"]]
+    validation_rows=data.queries["valid"][:32] if smoke else data.queries["valid"]
+    val=[(data.prompt(r),data.paths[r["item"]]) for r in validation_rows] if sft or smoke else []
     if smoke:
         indices=np.random.default_rng(seed).choice(len(examples),min(len(examples),500),replace=False)
         examples=[examples[int(i)] for i in indices]
-        val=val[:32]
     batch=(min(4,len(examples)) if sft else 1) if smoke else (128 if sft else 32)
     if batch%world():raise ValueError("Incompatible effective batch and DDP world size")
     maximum_micro=choose_microbatch(policy,examples,folder,batch) if sft else 1

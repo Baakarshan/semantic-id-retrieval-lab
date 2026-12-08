@@ -56,7 +56,7 @@ def fingerprint(arm):
 
 def stage(label,done,total,**extra):
     if int(os.environ.get("RANK",0))==0:
-        write("work/train-progress.json",dict(stage=label,done=int(done),total=int(total),updated=time.time(),**extra))
+        write(os.getenv("SID_PROGRESS","work/train-progress.json"),dict(stage=label,done=int(done),total=int(total),updated=time.time(),**extra))
 
 class Corpus:
     def __init__(self,tok,arm):

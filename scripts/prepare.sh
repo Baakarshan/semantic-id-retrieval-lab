@@ -37,9 +37,13 @@ second=$!
 group "$first" "$second"
 run merge "$py" -m quantizer.embedding merge --world 2
 stage quantizer-smoke 3 6
-run smoke-rqvae env CUDA_VISIBLE_DEVICES=0 "$py" -m quantizer.train rqvae --smoke
-run smoke-nrl env CUDA_VISIBLE_DEVICES=0 "$py" -m quantizer.train nrl --smoke
-run smoke-balanced env CUDA_VISIBLE_DEVICES="" "$py" -m quantizer.train balanced --smoke --device cpu
+run smoke-rqvae env CUDA_VISIBLE_DEVICES=0 "$py" -m quantizer.train rqvae --smoke &
+first=$!
+run smoke-nrl env CUDA_VISIBLE_DEVICES=1 "$py" -m quantizer.train nrl --smoke &
+second=$!
+run smoke-balanced env CUDA_VISIBLE_DEVICES="" "$py" -m quantizer.train balanced --smoke --device cpu &
+third=$!
+group "$first" "$second" "$third"
 stage quantizer-comparison 4 6
 run rqvae env CUDA_VISIBLE_DEVICES=0 "$py" -m quantizer.train rqvae &
 first=$!
