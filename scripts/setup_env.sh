@@ -7,10 +7,10 @@ flock 9
 if [[ ! -e .venv/bin/python ]]; then
     src="${REFERENCE_ENV:-/root/ace-dec08/.venv}"
     if [[ -x "$src/bin/python" ]]; then
-        cp -aL --link "$(readlink -f "$src")" .venv 2>/dev/null || {
-            # Packages are immutable; copy symlinks as symlinks for portability across volumes.
-            cp -a "$(readlink -f "$src")"/. .venv/
-        }
+        "$src/bin/python" -m venv --without-pip .venv
+        source_packages=$("$src/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        local_packages=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        echo "$source_packages" > "$local_packages/frozen-research-runtime.pth"
     else
         python3.11 -m venv .venv
         .venv/bin/python -m pip install -r requirements.txt
