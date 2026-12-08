@@ -1,10 +1,13 @@
 import unittest
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import numpy as np
 import torch
 from prepare import panel
 from quantizer.balanced import balanced_assign, quantize
 from quantizer.model import Quantizer, residual_ratio
-from quantizer.train import canonical_paths
+from quantizer.train import canonical_paths,fit_neural
 
 
 class QuantizerTests(unittest.TestCase):
@@ -52,3 +55,18 @@ class QuantizerTests(unittest.TestCase):
         paths,rate=canonical_paths(np.array([[0,1,2],[0,1,2],[0,2,2]]))
         self.assertEqual(rate,1/3)
         self.assertEqual([p[-1] for p in paths],['<d_0>','<d_1>','<c_2>'])
+
+    def test_validation_checkpoint_resume(self):
+        rng=np.random.default_rng(42)
+        x=rng.normal(size=(310,36)).astype('float32')
+        train=np.arange(275)
+        valid=np.arange(275,310)
+        with tempfile.TemporaryDirectory() as tmp, patch('quantizer.train.EPOCHS',20):
+            for arm in ('rqvae','nrl'):
+                path=Path(tmp)/arm
+                path.mkdir()
+                a,_,info=fit_neural(x,train,valid,path,'synthetic',arm,False,'cpu')
+                b,_,restored=fit_neural(x,train,valid,path,'synthetic',arm,False,'cpu')
+                self.assertEqual(info['best_epoch'],restored['best_epoch'])
+                self.assertLessEqual(info['epochs'],20)
+                np.testing.assert_array_equal(a,b)

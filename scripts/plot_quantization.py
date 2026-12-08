@@ -58,7 +58,7 @@ def main():
         summary.append('| '+' | '.join([label,*cells])+' |')
     summary.extend(['', '表内为固定种子的确定性全目录指标。', '',
         '## 5. 消融实验与机理诊断', '', '![三层码的碰撞率与各层利用率](figures/quantization.png)', '',
-        '## 6. 结论与局限性', '', '后续排序按事前指定的 NRL 码本运行。确定性第四位序号可区分共享三元组的商品。单种子量化结果未估计跨种子的变异。', '',
+        '## 6. 结论与局限性', '', '标准 RQ-VAE 码本用于主线 SFT 与两种 RL 训练。独立的 NRL 码本用于第二组 SFT。确定性第四位序号可区分共享三元组的商品。单种子量化结果未估计跨种子的变异。', '',
         '[原始汇总](../experiments/quantization.json)'])
     p=Path('docs/量化阶段报告.md')
     p.with_suffix('.tmp').write_text('\n'.join(summary)+'\n')

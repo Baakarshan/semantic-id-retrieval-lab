@@ -56,7 +56,7 @@ def panel(events,items):
     return {name:[r for r in rows if lo<=r['timestamp']<hi] for name,lo,hi in [('train',0,t1),('valid',t1,t2),('test',t2,2**63)]}
 
 def main():
-    if (DATA/'complete.json').exists():return
+    if (DATA/'complete.json').exists() and json.loads((DATA/'complete.json').read_text()).get('time_unit')=='unix_milliseconds':return
     upstream_module=upstream()
     start=int(dt.datetime(2018,10,1,tzinfo=dt.timezone.utc).timestamp())
     end=int(dt.datetime(2023,9,1,tzinfo=dt.timezone.utc).timestamp())
@@ -65,7 +65,7 @@ def main():
     for line in (data/fname).open():
         row=json.loads(line);user=row.get('user_id');parent=row.get('parent_asin');ts=row.get('timestamp',0)//1000
         if user and parent and start<=ts<=end:
-            events.append(dict(user_id=user,asin=parent,timestamp=ts))
+            events.append(dict(user_id=user,asin=parent,timestamp=ts,timestamp_ms=row['timestamp']))
     # Limit metadata kept in RAM to items present in eligible reviews.
     eligible={r['asin'] for r in events}
     meta={}
@@ -80,14 +80,18 @@ def main():
     for r in kept:
         i=products.setdefault(r['asin'],len(products))
         u=users.setdefault(r['user_id'],len(users))
-        ev.append((u,i,r['timestamp']))
+        ev.append((u,i,r['timestamp_ms']))
     items=[dict(item=i,asin=k,title=meta[k][0],description=meta[k][1]) for k,i in products.items()]
     splits=panel(ev,items)
     train_items=sorted({i for r in splits['train'] for i in (*r['history'],r['item'])})
     atomic(DATA/'items.jsonl',items,True)
     for name,rows in splits.items():atomic(DATA/(name+'.jsonl'),rows,True)
     atomic(DATA/'train_items.json',train_items)
-    summary=dict(users=len(users),items=len(items),train_catalog=len(train_items),records={k:len(v) for k,v in splits.items()},
+    tail=splits['train'][-20000:]
+    summary=dict(users=len(users),items=len(items),train_catalog=len(train_items),time_unit='unix_milliseconds',
+                 rl_train_tail=dict(count=len(tail),start_row=len(splits['train'])-len(tail),end_row_exclusive=len(splits['train']),
+                                    timestamp_bounds=[tail[0]['timestamp'],tail[-1]['timestamp']],tie_break='stable row order within timestamp'),
+                 records={k:len(v) for k,v in splits.items()},
                  bounds={k:[rows[0]['timestamp'],rows[-1]['timestamp']] for k,rows in splits.items()},upstream=UPSTREAM,
                  hash={p.name:hashlib.file_digest(p.open('rb'),'sha256').hexdigest() for p in sorted(DATA.glob("*.jsonl"))})
     atomic('experiments/data_summary.json',summary)

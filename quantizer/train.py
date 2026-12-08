@@ -16,8 +16,9 @@ from quantizer.model import Quantizer
 ROOT = Path('work/quant')
 ARMS = ('rqvae', 'nrl', 'balanced')
 SEED = 42
-EPOCHS = 10000
+EPOCHS = 2000
 BATCH = 20480
+PATIENCE = 10
 
 
 def save_binary(path, produce):
@@ -71,18 +72,24 @@ def profile_reference(model, example, nrl):
     return max(trials, key=lambda row: row['rows_s'])['micro'], trials
 
 
-def fit_neural(data, train, folder, fingerprint, arm, smoke, device):
+def fit_neural(data, train, validation, folder, fingerprint, arm, smoke, device):
     nrl = arm == 'nrl'
     torch.manual_seed(SEED)
     all_rows = torch.from_numpy(data).to(device)
     train_ids = torch.as_tensor(train, device=device)
     rows = all_rows[train_ids]
+    validation_rows = all_rows[torch.as_tensor(validation, device=device)]
     model = Quantizer(data.shape[1]).to(device)
     model.initialize(rows[:8192])
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
     path = folder / 'checkpoint.pt'
     start = 0
     errors = []
+    val_errors = []
+    best_mse = float('inf')
+    best_epoch = 0
+    best_model = None
+    stale = 0
     saved_seconds = 0
     begin = time.monotonic()
     if path.exists():
@@ -94,9 +101,14 @@ def fit_neural(data, train, folder, fingerprint, arm, smoke, device):
         start = saved['epoch']
         errors = saved['errors']
         saved_seconds = saved['total_s']
+        best_mse, best_epoch, best_model, stale, val_errors = saved['validation']
     epochs = 100 if smoke else EPOCHS
     micro, trials = profile_reference(model, rows[:BATCH], nrl)
+    last = start
     for epoch in range(start + 1, epochs + 1):
+        if not smoke and stale >= PATIENCE:
+            break
+        last = epoch
         rng = torch.Generator(device=device).manual_seed(SEED + epoch)
         permutation = torch.randperm(len(rows), generator=rng, device=device)
         mean_error = torch.zeros((), device=device)
@@ -110,16 +122,27 @@ def fit_neural(data, train, folder, fingerprint, arm, smoke, device):
             optimizer.step()
         if epoch <= 10 or epoch % 10 == 0:
             errors.append([epoch, float(mean_error)])
-        if epoch % (10 if smoke else 50) == 0 or epoch == epochs:
+        if epoch % 10 == 0 or epoch == epochs:
+            with torch.inference_mode():
+                val_mse=sum(float(model(block,nrl)[1]) * len(block) for block in validation_rows.split(micro))/len(validation_rows)
+            val_errors.append([epoch,val_mse])
+            if val_mse < best_mse * (1-1e-5):
+                best_mse, best_epoch, stale = val_mse, epoch, 0
+                best_model = {name:value.detach().cpu().clone() for name,value in model.state_dict().items()}
+            else:
+                stale += 1
             seconds = saved_seconds + time.monotonic() - begin
             state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(), epoch=epoch,
-                         errors=errors, signature=fingerprint, total_s=seconds)
+                         errors=errors, signature=fingerprint, total_s=seconds,
+                         validation=(best_mse,best_epoch,best_model,stale,val_errors))
             save_binary(path, lambda f: torch.save(state, f))
             atomic(folder/'progress.json', dict(stage=arm, done=epoch, total=epochs, elapsed_s=seconds,
-                   grad_norm=float(grad), mse=float(mean_error), updated=time.time()))
+                   grad_norm=float(grad), mse=float(mean_error), validation_mse=val_mse,
+                   best_epoch=best_epoch, validations_without_improvement=stale, updated=time.time()))
     if smoke and not np.mean([v for _, v in errors[-3:]]) < np.mean([v for _, v in errors[:3]]):
         raise RuntimeError(f"Smoke reconstruction loss failed to improve: {errors[:3]} .. {errors[-3:]}")
     assignments = []
+    model.load_state_dict(best_model)
     squared = 0
     model.eval()
     with torch.inference_mode():
@@ -127,7 +150,8 @@ def fit_neural(data, train, folder, fingerprint, arm, smoke, device):
             _, mse, codes = model(group, nrl)
             assignments.append(codes.cpu().numpy())
             squared += float(mse) * len(group)
-    info = dict(epochs=epochs, batch_size=BATCH, rate=0.001, precision='FP32', nrl_weight=int(nrl),
+    info = dict(epochs=last, max_epochs=epochs, best_epoch=best_epoch, best_validation_mse=best_mse,
+                validation_trace=val_errors, patience=PATIENCE, batch_size=BATCH, rate=0.001, precision='FP32', nrl_weight=int(nrl),
                 micro=micro, trials=trials, elapsed_s=saved_seconds + time.monotonic() - begin,
                 peak_gib=torch.cuda.max_memory_allocated()/2**30 if device == 'cuda' else 0,
                 reconstruction_trace=errors)
@@ -144,11 +168,19 @@ def train_arm(arm, smoke, device):
     if smoke:
         selected = train[np.random.default_rng(SEED).permutation(len(train))[:500]]
         all_rows = all_rows[selected]
-        train = np.arange(len(selected))
+        validation = np.arange(min(50,len(selected)-256))
+        train = np.arange(len(validation),len(selected))
+    else:
+        val_targets = sorted({json.loads(line)['item'] for line in Path('work/data/valid.jsonl').open()})
+        take = min(512, max(1,len(train)//10), len(val_targets), len(train)-256)
+        validation = np.sort(np.random.default_rng(SEED).choice(val_targets,take,replace=False))
+        train = np.setdiff1d(train,validation)
+    if not len(validation) or np.intersect1d(validation,train).size:
+        raise ValueError('Empty or overlapping quantizer validation panel')
     code_hash = hashlib.sha256()
     for source in ('train.py', 'model.py', 'balanced.py'):
         code_hash.update((Path(__file__).parent / source).read_bytes())
-    signature = hashlib.sha256((emb_sig + arm + str(smoke) + code_hash.hexdigest()).encode()+train.tobytes()).hexdigest()
+    signature = hashlib.sha256((emb_sig + arm + str(smoke) + code_hash.hexdigest()).encode()+train.tobytes()+validation.tobytes()).hexdigest()
     folder = ROOT / ('smoke' if smoke else 'full') / arm
     folder.mkdir(parents=True, exist_ok=True)
     if (folder/'metrics.json').exists():
@@ -172,19 +204,24 @@ def train_arm(arm, smoke, device):
                 candidates.append((time.monotonic()-stamp,num))
         threads = min(candidates)[1]
         with threadpool_limits(threads):
-            codes, mse, objects = quantize(all_rows, train, notify)
+            codes, mse, objects = quantize(all_rows, train, notify, validation=validation)
         save_binary(folder/'codebooks.npz', lambda f: np.savez(f, **objects))
-        info = dict(algorithm='train-only PCA and balanced residual Lloyd; max 30 iterations per book',
+        info = dict(algorithm='train-only PCA and balanced residual Lloyd with validation distortion early stopping',
+                    best_iterations=objects['best_iterations'].tolist(),iterations=objects['iterations'].tolist(),
+                    epoch_cap=2000, best_validation_mse_per_level=objects['validation_mse'].tolist(),
                     cpu_threads=threads, thread_trials=candidates, elapsed_s=time.monotonic()-begin, peak_gib=0)
     else:
-        codes, mse, info = fit_neural(all_rows, train, folder, signature, arm, smoke, device)
+        codes, mse, info = fit_neural(all_rows, train, validation, folder, signature, arm, smoke, device)
     paths, collision = canonical_paths(codes)
     assert len(codes) == len(all_rows) and codes.shape[1] == 3 and np.isfinite(mse)
     if codes.min() < 0 or codes.max() >= 256:
         raise ValueError('Invalid code')
     save_binary(folder/'codes.npz', lambda f: np.savez(f, codes=codes))
+    atomic(folder/'sid.json',paths)
     stats = dict(signature=signature, embedding_signature=emb_sig, arm=arm, seed=SEED, items=len(paths),
-                 train_items=len(train), mse=mse, fraction_excess_triples=collision,
+                 train_items=len(train), validation_items=len(validation),
+                 validation_item_sha256=hashlib.sha256(validation.tobytes()).hexdigest(),
+                 sid_sha256=hashlib.sha256((folder/'sid.json').read_bytes()).hexdigest(),mse=mse, fraction_excess_triples=collision,
                  fraction_needing_ordinal=sum(len(p)==4 for p in paths)/len(paths), final_collision_rate=0,
                  codebook_utilization=[len(np.unique(v))/256 for v in codes.T],
                  train_codebook_utilization=[len(np.unique(v))/256 for v in codes[train].T], **info)
@@ -198,7 +235,7 @@ def publish():
     signatures = {m['embedding_signature'] for m in metrics.values()}
     if len(signatures) != 1:
         raise ValueError("Mismatched source embeddings")
-    chosen = 'nrl'
+    chosen = 'rqvae'
     with np.load(full/chosen/'codes.npz') as handle:
         codes = handle['codes']
     paths, _ = canonical_paths(codes)
@@ -206,7 +243,7 @@ def publish():
         raise ValueError("SID count mismatch")
     atomic(ROOT/'sid.json', paths)
     atomic('experiments/quantization.json', dict(arms=metrics, selected=chosen,
-           selection='Precommitted RQ-VAE + NRL with deterministic per-triple ordinal',
+           selection='Precommitted RQ-VAE for main SFT/RL and independent NRL SID for comparison SFT',
            sid_sha256=hashlib.sha256((ROOT/'sid.json').read_bytes()).hexdigest(),
            commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()))
 

@@ -29,24 +29,40 @@ def balanced_assign(rows, centers):
     return result
 
 
-def quantize(embeddings, train, notify, k=256):
+def quantize(embeddings, train, notify, k=256, validation=None, max_iterations=2000):
     rng = np.random.default_rng(42)
     pca = PCA(n_components=32, svd_solver='randomized', random_state=42).fit(embeddings[train])
     latent = pca.transform(embeddings)
     residual = latent.copy()
     all_codes = []
     books = []
+    iterations, selected, val_errors = [], [], []
+    used = 0
     for level in range(3):
         rows = residual[train]
         centers = rows[rng.choice(len(rows), k, replace=False)].copy()
         previous = None
-        for iteration in range(30):
+        best = float('inf')
+        chosen = None
+        # Reserve at least one Lloyd update for each subsequent codebook.
+        for iteration in range(1, max_iterations-used-(2-level)+1):
             assignments = balanced_assign(rows, centers)
-            notify(level * 30 + iteration + 1, 90)
-            if previous is not None and np.array_equal(previous, assignments):
-                break
             centers = np.stack([rows[assignments == i].mean(0) for i in range(k)])
+            quality = (float(cdist(residual[validation], centers, 'sqeuclidean').min(1).mean()/rows.shape[1])
+                       if validation is not None else float(np.square(rows-centers[assignments]).mean()))
+            if quality < best * (1-1e-5):
+                best = quality
+                chosen = (centers.copy(), assignments.copy(), iteration)
+            notify(used+iteration, max_iterations)
+            converged = previous is not None and np.array_equal(previous, assignments)
+            if converged or iteration-chosen[2] >= 10:
+                break
             previous = assignments
+        used += iteration
+        iterations.append(iteration)
+        centers, assignments, selected_iteration = chosen
+        selected.append(selected_iteration)
+        val_errors.append(best)
         ids = np.concatenate([cdist(block, centers, 'sqeuclidean').argmin(1)
                               for block in np.array_split(residual, max(1, len(residual)//2048))])
         ids[train] = assignments
@@ -55,4 +71,5 @@ def quantize(embeddings, train, notify, k=256):
         residual -= centers[ids]
     decoded = pca.inverse_transform(latent - residual)
     return np.stack(all_codes, axis=1), float(np.mean(np.square(decoded - embeddings))), dict(
-        books=np.stack(books), components=pca.components_, mean=pca.mean_)
+        books=np.stack(books), components=pca.components_, mean=pca.mean_,
+        iterations=np.asarray(iterations), best_iterations=np.asarray(selected), validation_mse=np.asarray(val_errors))
