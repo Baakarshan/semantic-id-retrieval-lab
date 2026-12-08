@@ -101,63 +101,63 @@
   {
     "group": "base",
     "path": "config.json",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
-    "size": 684,
-    "digest": "169d606d5cf502a5628a52381586679a6d0caaab"
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+    "size": 681,
+    "digest": "141506237b9022c4ab3e01734cfafb9310b57d2d"
   },
   {
     "group": "base",
     "path": "generation_config.json",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
     "size": 138,
     "digest": "cbbb3133034e192527e5321b4c679154e4819ab8"
   },
   {
     "group": "base",
     "path": "merges.txt",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
     "size": 1671839,
     "digest": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0"
   },
   {
     "group": "base",
     "path": "model.safetensors",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
-    "size": 3087467144,
-    "digest": "a961db72e75d52b18e6b0c9d379e51a26973b233385e0e127fdda7d648aec796"
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+    "size": 988097824,
+    "digest": "88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342"
   },
   {
     "group": "base",
     "path": "tokenizer.json",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
     "size": 7031645,
     "digest": "443909a61d429dff23010e5bddd28ff530edda00"
   },
   {
     "group": "base",
     "path": "tokenizer_config.json",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
     "size": 7228,
     "digest": "ba7e4c5637b9732dadcd66286ce48334e8b31e9e"
   },
   {
     "group": "base",
     "path": "vocab.json",
-    "repo": "Qwen/Qwen2.5-1.5B",
+    "repo": "Qwen/Qwen2.5-0.5B",
     "kind": "models",
-    "revision": "8faed761d45a263340a0528343f099c05c9a4323",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
     "size": 2776833,
     "digest": "4783fe10ac3adce15ac8f358ef5462739852c569"
   }
