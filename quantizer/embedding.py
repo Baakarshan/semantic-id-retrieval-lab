@@ -1,0 +1,97 @@
+"""Frozen Qwen last-token pooling with disjoint rank shards and atomic reusable chunks."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import numpy as np
+import torch
+from transformers import AutoModel,AutoTokenizer
+from prepare import atomic
+
+ROOT=Path('work/embedding')
+def write_npz(p,**arrays):
+    p.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
+        np.savez(f,**arrays);f.flush();os.fsync(f.fileno())
+    os.replace(f.name,p)
+
+@torch.inference_mode()
+def embed(rank,world,smoke):
+    items=[json.loads(l) for l in Path('work/data/items.jsonl').open()]
+    if smoke: items=items[:500]
+    assert all(i==u['item'] for i,u in enumerate(items))
+    mode=ROOT/('smoke' if smoke else 'full')
+    group=list(range(rank,len(items),world))
+    model_path=Path('work/assets/embedding')
+    tok=AutoTokenizer.from_pretrained(model_path,padding_side='left',local_files_only=True)
+    lm=AutoModel.from_pretrained(model_path,dtype=torch.bfloat16,attn_implementation='sdpa',local_files_only=True).cuda().eval()
+    def forward(ids):
+        txt=[(items[i]['title']+' '+items[i]['description']).strip() for i in ids]
+        inp=tok(txt,padding=True,truncation=True,max_length=512,return_tensors='pt').to('cuda')
+        h=lm(**inp,use_cache=False).last_hidden_state[:,-1,:].float()
+        return torch.nn.functional.normalize(h,dim=1).cpu().numpy()
+    # Warm memory paths before measuring throughput on identical chronological-independent rows.
+    witness=group[:min(96,len(group))]
+    if not witness: return
+    forward(witness[:1])
+    ref=None; trials=[]
+    for size in [4,8,16,32]:
+        try:
+            start=time.perf_counter()
+            out=np.concatenate([forward(witness[j:j+size]) for j in range(0,len(witness),size)])
+            seconds=time.perf_counter()-start
+            if ref is None:ref=out
+            min_cos=float((out*ref).sum(1).min())
+            trials.append(dict(size=size,items_s=len(witness)/seconds,min_cos=min_cos))
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache();break
+    batch=max((r for r in trials if r['min_cos']>=.999),key=lambda r:r['items_s'])['size']
+    atomic(mode/f'rank-{rank}-policy.json',dict(trials=trials,batch=batch))
+    signature=hashlib.sha256((Path('work/data/complete.json').read_text()+Path('configs/hub-lock.json').read_text()).encode()).hexdigest()
+    for j in range(0,len(group),128):
+        ids=group[j:j+128]
+        path=mode/f'rank-{rank}-{world}-{j}.npz'
+        if not path.exists():
+            chunks=[]
+            k=0
+            while k<len(ids):
+                sub=ids[k:k+batch]
+                try: vec=forward(sub)
+                except torch.cuda.OutOfMemoryError:
+                    if batch==1:raise
+                    batch=max(1,batch//2);torch.cuda.empty_cache();continue
+                chunks.append(vec);k+=len(sub)
+            write_npz(path,ids=ids,embedding=np.vstack(chunks),signature=signature)
+        with np.load(path) as f:
+            v=f['embedding']
+            if not np.array_equal(f['ids'],ids) or str(f['signature'])!=signature or not np.isfinite(v).all() or not np.allclose(np.linalg.norm(v,axis=1),1,atol=1e-4):
+                raise RuntimeError(f"Stale or invalid embedding {path}")
+        atomic(mode/f'rank-{rank}-progress.json',dict(stage='embedding',done=min(j+128,len(group)),total=len(group),updated=time.time()))
+    atomic(mode/f'rank-{rank}-done.json',dict(world=world,n=len(group),signature=signature))
+
+def merge(world):
+    folder=ROOT/'full'
+    items=sum(1 for _ in Path('work/data/items.jsonl').open())
+    output=None;seen=np.zeros(items,bool)
+    signature=hashlib.sha256((Path('work/data/complete.json').read_text()+Path('configs/hub-lock.json').read_text()).encode()).hexdigest()
+    for r in range(world):
+        q=json.loads((folder/f'rank-{r}-done.json').read_text())
+        if q['world']!=world or q['signature']!=signature:raise ValueError('Wrong rank receipt')
+        for f in folder.glob(f'rank-{r}-{world}-*.npz'):
+            with np.load(f) as d:
+                ids=d['ids']; vec=d['embedding']
+                if np.any(ids%world!=r) or seen[ids].any() or str(d['signature'])!=signature:raise ValueError("Duplicate or stale shard")
+                if output is None:output=np.zeros((items,vec.shape[1]),np.float32)
+                output[ids]=vec;seen[ids]=True
+    if not seen.all():raise RuntimeError("Incomplete item coverage")
+    write_npz(ROOT/'catalog.npz',embedding=output,signature=signature)
+    atomic('experiments/embedding_summary.json',dict(n=items,dim=output.shape[1],model_revision='5cf2132abc99cad020ac570b19d031efec650f2b',
+        rank_policies=[json.loads((folder/f'rank-{r}-policy.json').read_text()) for r in range(world)],signature=signature))
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['embed','merge']);p.add_argument('--rank',type=int,default=0);p.add_argument('--world',type=int,default=1);p.add_argument('--smoke',action='store_true');args=p.parse_args()
+    if args.mode=='merge':merge(args.world)
+    else:embed(args.rank,args.world,args.smoke)
