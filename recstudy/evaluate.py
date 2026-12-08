@@ -44,16 +44,21 @@ def evaluate(arm,seed,smoke):
     if tune.exists():chunk=read(tune)["chosen"]
     else:
         sample=data.queries["valid"][0];p=data.prompt(sample);rates={};gold=None
-        for size in (32,64,128):
+        for size in (32,64,128,256,512,16,8,4,2,1):
+            if gold is not None and size<32:break
+            torch.cuda.reset_peak_memory_stats()
             torch.cuda.synchronize();t=time.monotonic()
             try:
                 scores=tree_scores(lm,trie,p,chunk=size)
                 time_spent=time.monotonic()-t
                 order=np.argsort(-scores,kind="stable")
                 if gold is None:gold=order
-                rates[size]=dict(seconds=time_spent,rank_match=bool(np.array_equal(order,gold)))
+                rates[size]=dict(seconds=time_spent,rank_match=bool(np.array_equal(order,gold)),
+                                 peak_bytes=torch.cuda.max_memory_allocated())
             except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache();continue
+                torch.cuda.empty_cache()
+                if gold is not None:break
+                continue
         chosen=[k for k in rates if rates[k]["rank_match"]]
         if not chosen:raise RuntimeError("No viable exact inference chunk size")
         chunk=min(chosen,key=lambda k:rates[k]["seconds"])

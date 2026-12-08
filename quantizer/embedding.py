@@ -74,18 +74,19 @@ def embed(rank,world,smoke):
         h=lm(**inp,use_cache=False).last_hidden_state[:,-1,:].float()
         return torch.nn.functional.normalize(h,dim=1).cpu().numpy()
     # Warm memory paths before measuring throughput on identical chronological-independent rows.
-    witness=group[:min(96,len(group))]
+    witness=group[:min(128,len(group))]
     if not witness: return
     forward(witness[:1])
     ref=None; trials=[]
-    for size in [4,8,16,32]:
+    for size in [v for v in (1,4,8,16,32,64,128) if v<=len(witness)]:
         try:
+            torch.cuda.reset_peak_memory_stats()
             start=time.perf_counter()
             out=np.concatenate([forward(witness[j:j+size]) for j in range(0,len(witness),size)])
             seconds=time.perf_counter()-start
             if ref is None:ref=out
             min_cos=float((out*ref).sum(1).min())
-            trials.append(dict(size=size,items_s=len(witness)/seconds,min_cos=min_cos))
+            trials.append(dict(size=size,items_s=len(witness)/seconds,min_cos=min_cos,peak_bytes=torch.cuda.max_memory_allocated()))
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache();break
     batch=max((r for r in trials if r['min_cos']>=.999),key=lambda r:r['items_s'])['size']
