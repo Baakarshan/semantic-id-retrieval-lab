@@ -26,7 +26,21 @@ if [[ -L work/assets/embedding ]]; then
     mkdir -p "$(readlink work/assets/embedding)"
 fi
 run read-data bash scripts/cpu_prepare.sh
-run inputs "$py" scripts/fetch_inputs.py embedding base
+# Prepare the exact inputs for both GPU shards while model weights are downloading.
+pretokenize() {
+    run tokenizer-files "$py" scripts/fetch_inputs.py embedding-tokenizer || return
+    run tokens-0 env CUDA_VISIBLE_DEVICES="" "$py" -m quantizer.embedding tokenize --rank 0 --world 2 &
+    local first_tokens=$!
+    run tokens-1 env CUDA_VISIBLE_DEVICES="" "$py" -m quantizer.embedding tokenize --rank 1 --world 2 &
+    local second_tokens=$!
+    group "$first_tokens" "$second_tokens"
+}
+stage prepare-model-and-text 1 6
+pretokenize &
+tokens_pid=$!
+run inputs "$py" scripts/fetch_inputs.py embedding base &
+inputs_pid=$!
+group "$tokens_pid" "$inputs_pid"
 stage embedding-smoke 1 6
 run embed-smoke env CUDA_VISIBLE_DEVICES=0 "$py" -m quantizer.embedding embed --smoke
 stage embedding-dual 2 6

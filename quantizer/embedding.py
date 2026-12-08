@@ -1,6 +1,7 @@
 """Frozen Qwen last-token pooling with disjoint rank shards and atomic reusable chunks."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -48,18 +49,41 @@ def write_npz(p,**arrays):
         np.savez(f,**arrays);f.flush();os.fsync(f.fileno())
     os.replace(f.name,p)
 
+def catalog_tokens(rank, world, smoke):
+    source = Path('work/data/items.jsonl')
+    raw = source.read_bytes()
+    items = [json.loads(line) for line in raw.splitlines()]
+    if smoke:
+        items = items[:500]
+    assert all(i == row['item'] for i, row in enumerate(items))
+    group = list(range(rank, len(items), world))
+    texts = [(items[i]['title'] + ' ' + items[i]['description']).strip() for i in group]
+    model_path = Path('work/assets/embedding')
+    tok = AutoTokenizer.from_pretrained(model_path, padding_side='left', local_files_only=True)
+    signature = hashlib.sha256(raw).hexdigest()
+    tokenizer_hash = hashlib.sha256(tok.backend_tokenizer.to_str().encode()).hexdigest()
+    mode = 'smoke' if smoke else 'full'
+    cache = ROOT / 'cpu-tokens-v1' / f'{signature}-{tokenizer_hash}' / f'{mode}-{rank}-{world}.json'
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with cache.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cache.is_file():
+            saved = json.loads(cache.read_bytes())
+            tokens, policy = saved['tokens'], saved['policy']
+        else:
+            tokens, policy = tokenize_shard(tok, texts, world)
+            atomic(cache, dict(tokens=tokens, policy=policy))
+        if len(tokens) != len(group):
+            raise ValueError('Incomplete catalogue token cache')
+    return group, texts, tok, tokens, policy
+
+
 @torch.inference_mode()
 def embed(rank,world,smoke):
-    items=[json.loads(l) for l in Path('work/data/items.jsonl').open()]
-    if smoke: items=items[:500]
-    assert all(i==u['item'] for i,u in enumerate(items))
-    mode=ROOT/('smoke' if smoke else 'full')
-    group=list(range(rank,len(items),world))
-    model_path=Path('work/assets/embedding')
-    tok=AutoTokenizer.from_pretrained(model_path,padding_side='left',local_files_only=True)
+    group,texts,tok,tokens,token_policy=catalog_tokens(rank,world,smoke)
     if not group:return
-    texts=[(items[i]['title']+' '+items[i]['description']).strip() for i in group]
-    tokens,token_policy=tokenize_shard(tok,texts,world)
+    mode=ROOT/('smoke' if smoke else 'full')
+    model_path=Path('work/assets/embedding')
     token_ids=dict(zip(group,tokens))
     check=group[:min(32,len(group))]
     old=tok(texts[:len(check)],padding=True,truncation=True,max_length=512,return_tensors='pt')
@@ -133,6 +157,9 @@ def merge(world):
         rank_policies=[json.loads((folder/f'rank-{r}-policy.json').read_text()) for r in range(world)],signature=signature))
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['embed','merge']);p.add_argument('--rank',type=int,default=0);p.add_argument('--world',type=int,default=1);p.add_argument('--smoke',action='store_true');args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['embed','merge','tokenize']);p.add_argument('--rank',type=int,default=0);p.add_argument('--world',type=int,default=1);p.add_argument('--smoke',action='store_true');args=p.parse_args()
     if args.mode=='merge':merge(args.world)
+    elif args.mode=='tokenize':
+        group,_,_,_,policy=catalog_tokens(args.rank,args.world,args.smoke)
+        print(json.dumps(dict(rank=args.rank,world=args.world,items=len(group),policy=policy)),flush=True)
     else:embed(args.rank,args.world,args.smoke)

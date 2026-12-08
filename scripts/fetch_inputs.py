@@ -93,6 +93,10 @@ if __name__=="__main__":
     entries=json.loads(LOCK.read_text())
     groups=args.groups or ['amazon','embedding','base']
     for group in groups:
-        subset=[e for e in entries if e['group']==group]
+        if group == 'embedding-tokenizer':
+            subset = [e for e in entries if e['group'] == 'embedding' and
+                      not e['path'].startswith('model')]
+        else:
+            subset=[e for e in entries if e['group']==group]
         if not subset:raise ValueError(group)
         for e in subset:get(e)
