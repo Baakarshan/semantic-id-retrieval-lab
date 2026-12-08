@@ -148,7 +148,8 @@ def choose_microbatch(policy,examples,folder,batch):
     if path.exists():
         return read(path)["microbatch"]
     width=min(8,batch//world())
-    sample=sorted(examples,key=lambda row:(len(row[0])+len(row[1]),len(row[1])),reverse=True)[:width]
+    sample=(examples.longest(width) if hasattr(examples,'longest') else
+            sorted(examples,key=lambda row:(len(row[0])+len(row[1]),len(row[1])),reverse=True)[:width])
     if len(sample)<width:sample=(sample*width)[:width]
     results=[]
     reserve=sum(p.numel()*p.element_size() for p in policy.parameters())*(2+int(world()>1))
