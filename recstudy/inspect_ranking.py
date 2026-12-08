@@ -11,8 +11,8 @@ from .train import directory, setup
 def inspect(request):
     baseline_ids = None
     for arm in ("sft", "grpo", "anchor"):
-        lm, tokenizer = setup(directory(arm, 42, False) / "weights")
-        data = Corpus(tokenizer)
+        lm, tokenizer = setup(directory(arm, 42, False) / "weights", arm)
+        data = Corpus(tokenizer, arm)
         row = data.queries["test"][request]
         scores = tree_scores(lm.eval(), Trie(data.paths, tokenizer.eos_token_id), data.prompt(row))
         ordered = np.argsort(-scores, kind="stable")

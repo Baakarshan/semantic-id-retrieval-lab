@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from transformers import AutoModelForCausalLM,AutoTokenizer
-from .data import Corpus,SID,fingerprint,read,stage,write
+from .data import Corpus, CUTOFF, MAX_NEW_TOKENS, SFT_ARMS, fingerprint, quantizer_for, read, recent_requests, sid_file, stage, write
 from .search import Trie,rewards,tree_scores
 
 BASE=Path("work/assets/base")
@@ -33,10 +33,13 @@ def scalar(value):
     if world()>1:dist.all_reduce(x)
     return x.cpu().numpy()
 
-def setup(source,train=False):
+def setup(source,arm,train=False):
     tok=AutoTokenizer.from_pretrained(source,local_files_only=True)
     lm=AutoModelForCausalLM.from_pretrained(source,local_files_only=True,dtype=torch.float32 if train else torch.bfloat16,attn_implementation="sdpa")
-    symbols=sorted({s for path in read(SID) for s in path})
+    if lm.config.hidden_size != 896 or lm.config.num_hidden_layers != 24:
+        raise ValueError("Expected Qwen2.5-0.5B Base architecture")
+    symbols=sorted({s for path in read(sid_file(arm)) for s in path}
+                   | {f"<{level}_{k}>" for level in "abc" for k in range(256)})
     added=tok.add_tokens(symbols,special_tokens=False)
     if added or len(tok)>lm.config.vocab_size:
         lm.resize_token_embeddings(max(len(tok),lm.config.vocab_size),mean_resizing=False)
@@ -99,7 +102,7 @@ def weight_digest(directory):
     return digest.hexdigest()
 
 def directory(arm,seed,smoke):
-    return Path("work")/("smoke-trials" if smoke else "trials")/(arm if arm=="sft" else f"{arm}-{seed}")
+    return Path("work")/("smoke-trials" if smoke else "trials")/(arm if arm in SFT_ARMS else f"{arm}-{seed}")
 
 def validate(policy,examples):
     value=0.;n=0
@@ -193,21 +196,24 @@ def train(arm,seed,smoke):
             (folder/"resume.pt").unlink(missing_ok=True)
     sync()
     if (folder/"trained.json").is_file() and ((folder/"weights/config.json").is_file() or (folder/"evaluation.json").is_file()):return
-    sft=arm=="sft"
+    sft=arm in SFT_ARMS
     source=BASE if sft else directory("sft",42,smoke)/"weights"
     starting_hash=[weight_digest(source) if rank()==0 else None]
     if world()>1:dist.broadcast_object_list(starting_hash,src=0)
-    lm,tok=setup(source,True)
+    lm,tok=setup(source,arm,True)
     if not sft and float(getattr(lm.config,"attention_dropout",0))!=0:
         raise ValueError("Fresh rollout likelihood requires zero attention dropout")
-    data=Corpus(tok)
+    data=Corpus(tok,arm)
     policy=Policy(lm,tok.eos_token_id)
     ref=None
     if not sft:
-        frozen,_=setup(source)
+        frozen,_=setup(source,arm)
         ref=Policy(frozen.eval().requires_grad_(False),tok.eos_token_id)
     trie=Trie(data.paths,tok.eos_token_id)
-    examples=data.sft_examples() if sft else data.queries["train"]
+    if trie.max_depth > MAX_NEW_TOKENS:
+        raise ValueError("Trie exceeds rollout token limit")
+    examples=data.sft_examples() if sft else recent_requests(data.queries["train"])
+    training_window=None if sft else dict(count=len(examples),first=examples[0]["timestamp"],last=examples[-1]["timestamp"])
     val=[(data.prompt(r),data.paths[r["item"]]) for r in data.queries["valid"]]
     if smoke:
         indices=np.random.default_rng(seed).choice(len(examples),min(len(examples),500),replace=False)
@@ -218,11 +224,11 @@ def train(arm,seed,smoke):
     maximum_micro=choose_microbatch(policy,examples,folder,batch) if sft else 1
     ddp=nn.parallel.DistributedDataParallel(policy,device_ids=[torch.cuda.current_device()],broadcast_buffers=False,gradient_as_bucket_view=True) if world()>1 else policy
     steps=math.ceil(len(examples)/batch)
-    total=100 if smoke else steps*(10 if sft else 1)
+    total=100 if smoke else steps*(4 if sft else 1)
     lr=.0003 if sft else .00001
     optimizer=torch.optim.AdamW(policy.parameters(),lr=lr,fused=True)
-    data_hash=fingerprint()
-    signature=f"{data_hash}/{starting_hash[0]}/{arm}/{seed}/{batch}/{total}/v3"
+    data_hash=fingerprint(arm)
+    signature=f"{data_hash}/{starting_hash[0]}/{arm}/{seed}/{batch}/{total}/v4"
     ck=folder/"resume.pt"
     start=0;best=float("inf");stale=0;trace=[];counts=np.zeros(3);observed=[]
     previous_seconds=0.
@@ -302,6 +308,9 @@ def train(arm,seed,smoke):
                   loss_last=float(np.mean(observed[-10:])),validation=trace,rollout_hits=int(counts[0]),
                   anchor_neighbors_l12=int(counts[1]),anchor_neighbors_l1=int(counts[2]),dataset_sha256=data_hash,
                   starting_weights_sha256=starting_hash[0],weights_sha256=weight_digest(folder/"weights"),
+                  base="Qwen/Qwen2.5-0.5B",quantizer=quantizer_for(arm),training_window=training_window,
+                  train_examples=len(examples),cutoff=CUTOFF,max_epochs=4 if sft else 1,max_new_tokens=MAX_NEW_TOKENS,
+                  sid_sha256=hashlib.sha256(sid_file(arm).read_bytes()).hexdigest(),
                   wall_seconds_session=time.monotonic()-begin,wall_seconds=previous_seconds+time.monotonic()-begin,peak_gib=torch.cuda.max_memory_allocated()/2**30,
                   git=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip())
         if smoke and sft and not info["loss_last"]<info["loss_first"]:
@@ -313,7 +322,7 @@ def train(arm,seed,smoke):
 
 if __name__=="__main__":
     args=argparse.ArgumentParser()
-    args.add_argument("arm",choices=["sft","grpo","anchor"]);args.add_argument("seed",type=int)
+    args.add_argument("arm",choices=[*SFT_ARMS,"grpo","anchor"]);args.add_argument("seed",type=int)
     args.add_argument("--smoke",action="store_true")
     a=args.parse_args();initialize()
     try:train(a.arm,a.seed,a.smoke)

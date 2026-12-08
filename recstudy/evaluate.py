@@ -27,15 +27,15 @@ def evaluate(arm,seed,smoke):
     if (folder/"evaluation.json").exists():return
     train=read(folder/"trained.json")
     if rank()==0:
-        identity=dict(weights_sha256=weight_digest(folder/"weights"),input_sha256=fingerprint())
+        identity=dict(weights_sha256=weight_digest(folder/"weights"),input_sha256=fingerprint(arm))
         if (identity["weights_sha256"]!=train["weights_sha256"] or identity["input_sha256"]!=train["dataset_sha256"]):
             raise ValueError("Input catalogue or frozen checkpoint differs from the training receipt")
         saved=folder/"evaluation-input.json"
         if saved.exists() and read(saved)!=identity:raise ValueError("Different checkpoint in evaluation cache")
         write(saved,identity)
     sync()
-    lm,tok=setup(folder/"weights");lm.eval()
-    data=Corpus(tok);trie=Trie(data.paths,tok.eos_token_id)
+    lm,tok=setup(folder/"weights",arm);lm.eval()
+    data=Corpus(tok,arm);trie=Trie(data.paths,tok.eos_token_id)
     split=data.queries["test"]
     if smoke:split=split[:min(4,len(split))]
     # Tune parent-node chunking only on native validation requests. All catalogue items must retain their ranks.
@@ -90,7 +90,7 @@ def evaluate(arm,seed,smoke):
              exact={**{f"hit{k}":float(np.mean(pos<=k)) for k in KS},"ndcg10":ndcg(pos,10)},
              beam50={**{f"hr{k}":float(np.mean(bp<=k)) for k in (5,10,20)},
                      **{f"ndcg{k}":ndcg(bp,k) for k in (5,10,20)}},
-             training=train,full_catalogue=len(data.paths),input_sha256=fingerprint(),complete=True)
+             training=train,full_catalogue=len(data.paths),input_sha256=fingerprint(arm),complete=True)
         if result["cc"]!=0:raise ValueError("Illegal decoded catalogue item")
         write(folder/"evaluation.json",result)
     sync()

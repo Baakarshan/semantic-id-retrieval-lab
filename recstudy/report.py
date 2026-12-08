@@ -34,16 +34,28 @@ def main():
     baseline,ref=records("sft",42);identity=ref[:,:3];u=ref[:,1]
     if not np.array_equal(ref[:,0],np.arange(len(ref))):raise ValueError("Unordered test records")
     names=[*(f"Hit@{k}" for k in KS),"NDCG@10"]
-    values={"sft":[measures(ref[:,3])]};stats={"sft":[baseline]};allr={}
+    alternative,alt=records("sft-nrl",42)
+    if not np.array_equal(identity,alt[:,:3]):
+        raise ValueError("SFT quantization comparison requires identical requests")
+    values={"sft":[measures(ref[:,3])],"sft-nrl":[measures(alt[:,3])]}
+    stats={"sft":[baseline],"sft-nrl":[alternative]};allr={}
+    quant=read("experiments/quantization.json")["arms"]
+    if baseline["training"]["starting_weights_sha256"]!=alternative["training"]["starting_weights_sha256"]:
+        raise ValueError("Independent SFT runs used different base weights")
+    if baseline["training"]["quantizer"]!="rqvae" or alternative["training"]["quantizer"]!="nrl":
+        raise ValueError("SFT codebook identity mismatch")
     for name in ("grpo","anchor"):
         values[name]=[];stats[name]=[];allr[name]=[]
         for seed in SEEDS:
             st,arr=records(name,seed)
             if not np.array_equal(identity,arr[:,:3]):raise ValueError("Test request mismatch")
+            if (st["training"]["starting_weights_sha256"]!=baseline["training"]["weights_sha256"]
+                    or st["training"]["sid_sha256"]!=baseline["training"]["sid_sha256"]):
+                raise ValueError("RL arm did not start from the frozen main SFT and SID")
             stats[name].append(st);values[name].append(measures(arr[:,3]));allr[name].append(arr[:,3])
     means={k:np.mean(v,axis=0) for k,v in values.items()}
     comparisons={}
-    for key,base in (("grpo","sft"),("anchor","sft"),("anchor","grpo")):
+    for key,base in (("sft-nrl","sft"),("grpo","sft"),("anchor","sft"),("anchor","grpo")):
         comparisons[f"{key}-{base}"]=dict(zip(names,interval(means[key]-means[base],u)))
     shifts={}
     for split,bounds in {"1":(1,1),"2–10":(2,10),"11–50":(11,50),"51–100":(51,100),"101–200":(101,200),"201–500":(201,500),"501+":(501,np.inf)}.items():
@@ -58,7 +70,7 @@ def main():
                 seeds=list(SEEDS),bootstrap_draws=2000,bootstrap_seed=42,
                 estimates={k:dict(zip(names,interval(v,u))) for k,v in means.items()},comparisons=comparisons,
                 seed_means={k:np.asarray(v).mean(1).tolist() for k,v in values.items()},metrics=names,
-                rank_slices=shifts,runs=stats)
+                rank_slices=shifts,runs=stats,quantizers=quant)
     publish()
     from scripts.plot_recall import plots
     plots(result)
@@ -68,6 +80,7 @@ def main():
         "![系统与损失](figures/recall-pipeline.png)","","## 3. 实验设置与基线协议","",
         f"固定 Industrial 数据的全局时间 8∶1∶1 划分。最大历史长度 10。测试含 {result['n']} 条请求、{result['real_users']} 名用户及 {result['catalogue']} 个候选。两组 RL 各使用 42、2024、2025 三个种子。训练使用 FP32 参数与 BF16 自动混合精度。","","## 4. 定量结果与统计检验","",
         "| 策略 | "+" | ".join(names)+" |","|---|"+"---:|"*len(names)]
+    labels={"sft":"RQ-VAE SFT","sft-nrl":"NRL SFT","grpo":"RQ-VAE GRPO","anchor":"RQ-VAE GRPO + Anchor"}
     for name in means:
         cells=[]
         for col in names:
@@ -76,7 +89,19 @@ def main():
             if est["mean"]==levels[0]:x="**"+x+"**"
             elif len(levels)>1 and est["mean"]==levels[1]:x="<u>"+x+"</u>"
             cells.append(x)
-        report.append("| "+name+" | "+" | ".join(cells)+" |")
+        report.append("| "+labels[name]+" | "+" | ".join(cells)+" |")
+    report+=["","### 码本与检查点谱系","","Qwen2.5-0.5B Base 在两组 SFT 中独立学习。六组 RL 共享 RQ-VAE SFT 权重和同一目录。SFT 的完整训练窗最多训练 4 轮，整段上下文上限为 256。RL 使用训练窗最近至多 20,000 条请求，训练 1 轮。","",
+        "| 训练组 | 种子 | 量化器 | 训练请求或多任务样本 | 起始权重 SHA-256 前缀 | 最终权重 SHA-256 前缀 | SID SHA-256 前缀 |",
+        "|---|---:|---|---:|---|---|---|"]
+    for arm,records_for_arm in stats.items():
+        for record in records_for_arm:
+            t=record["training"]
+            report.append(f"| {labels[arm]} | {t['seed']} | {t['quantizer']} | {t['train_examples']} | {t['starting_weights_sha256'][:16]} | {t['weights_sha256'][:16]} | {t['sid_sha256'][:16]} |")
+    report+=["","| 量化器 | 重建 MSE | 三元组超额碰撞占比 | 最终映射碰撞率 | 各层码本利用率 |","|---|---:|---:|---:|---|"]
+    for arm in ("rqvae","nrl","balanced"):
+        q=quant[arm]
+        utilization=" / ".join(f"{v:.4f}" for v in q["codebook_utilization"])
+        report.append(f"| {arm} | {q['mse']:.6f} | {q['fraction_excess_triples']:.5f} | {q['final_collision_rate']:.5f} | {utilization} |")
     report+=["","表中区间为固定种子平均后的 2,000 次用户成组配对 Bootstrap 区间。逐种子指标、Beam-50 辅助结果和非法数列于实验台账。","",
         "![召回深度变化](figures/recall-delta.png)","","## 5. 消融实验与机理诊断","",
         "按冻结 SFT 的真值名次分组。下图给出各臂相对 SFT 的 Hit@500 变化。","",

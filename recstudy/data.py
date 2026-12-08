@@ -7,7 +7,30 @@ import time
 from pathlib import Path
 
 DATA = Path("work/data")
-SID = Path("work/quant/sid.json")
+CUTOFF = 256
+MAX_NEW_TOKENS = 6
+SFT_ARMS = ("sft", "sft-nrl")
+
+
+def quantizer_for(arm):
+    return "nrl" if arm == "sft-nrl" else "rqvae"
+
+
+def sid_file(arm):
+    return Path("work/quant/full") / quantizer_for(arm) / "sid.json"
+
+
+def recent_requests(rows, limit=20_000):
+    ordered = sorted(enumerate(rows), key=lambda entry: (entry[1]["timestamp"], entry[0]))
+    return [row for _, row in ordered[-limit:]]
+
+
+def clip_target_pair(prompt, target):
+    """Keep the response and EOS intact within the token budget."""
+    room = CUTOFF - len(target) - 1
+    if room < 1:
+        raise ValueError("Target exceeds the training context")
+    return prompt[-room:], target
 
 def write(path, value):
     path=Path(path)
@@ -24,9 +47,9 @@ def rows(path):
     with Path(path).open() as stream:
         return [json.loads(line) for line in stream if line.strip()]
 
-def fingerprint():
+def fingerprint(arm):
     h=hashlib.sha256()
-    for file in (SID,DATA/"items.jsonl",DATA/"train.jsonl",DATA/"valid.jsonl",DATA/"test.jsonl"):
+    for file in (sid_file(arm),DATA/"items.jsonl",DATA/"train.jsonl",DATA/"valid.jsonl",DATA/"test.jsonl"):
         with file.open("rb") as f:
             for block in iter(lambda:f.read(1<<20),b""):h.update(block)
     return h.hexdigest()
@@ -36,9 +59,9 @@ def stage(label,done,total,**extra):
         write("work/train-progress.json",dict(stage=label,done=int(done),total=int(total),updated=time.time(),**extra))
 
 class Corpus:
-    def __init__(self,tok):
+    def __init__(self,tok,arm):
         self.tok=tok
-        self.sid=read(SID)
+        self.sid=read(sid_file(arm))
         self.paths=[tok.convert_tokens_to_ids(path) for path in self.sid]
         for names,ids in zip(self.sid,self.paths):
             if not ids or tok.encode("".join(names),add_special_tokens=False)!=ids:
@@ -53,7 +76,7 @@ class Corpus:
 
     def encode(self,x):return self.tok.encode(x,add_special_tokens=False)
     def instruction(self,text,question):
-        return self.encode("Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.\n\n### Instruction:\n"+question+"\n\n### Input:\n"+text+"\n\n### Response:\n")[-448:]
+        return self.encode("Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.\n\n### Instruction:\n"+question+"\n\n### Input:\n"+text+"\n\n### Response:\n")[-(CUTOFF - MAX_NEW_TOKENS):]
 
     def prompt(self,row):
         history=", ".join(self.names[i] for i in row["history"][-10:])
@@ -72,4 +95,4 @@ class Corpus:
             rec="; ".join(self.names[i] for i in row["history"][-10:])
             target=str(self.items[row["item"]].get("title") or self.names[row["item"]])
             examples.append((self.instruction(rec,"Predict the title of the next product given the chronological history."),self.encode(target)[:64]))
-        return examples
+        return [clip_target_pair(p,t) for p,t in examples]

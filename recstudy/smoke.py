@@ -6,7 +6,7 @@ from .data import write
 
 
 def finalize():
-    roots = [Path("work/smoke-trials") / arm for arm in ("sft", "grpo-42", "anchor-42")]
+    roots = [Path("work/smoke-trials") / arm for arm in ("sft", "sft-nrl", "grpo-42", "anchor-42")]
     receipts = []
     for root in roots:
         training = json.loads((root / "trained.json").read_text())
