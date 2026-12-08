@@ -18,12 +18,14 @@ for arm in sft grpo anchor; do
   run "smoke-$arm" env CUDA_VISIBLE_DEVICES=0 "$py" -m recstudy.train "$arm" 42 --smoke
   run "smoke-eval-$arm" env CUDA_VISIBLE_DEVICES=0 "$py" -m recstudy.evaluate "$arm" 42 --smoke
 done
+run verify-smoke "$py" -m recstudy.smoke
 for arm in sft grpo anchor; do
   seeds=(42)
   if [[ "$arm" != sft ]]; then seeds=(42 2024 2025); fi
   for seed in "${seeds[@]}"; do
     run "$arm-$seed" "$py" -m torch.distributed.run --standalone --nproc-per-node=2 --module recstudy.train "$arm" "$seed"
     run "eval-$arm-$seed" "$py" -m torch.distributed.run --standalone --nproc-per-node=2 --module recstudy.evaluate "$arm" "$seed"
+    "$py" -m recstudy.ledger
   done
 done
 run report "$py" -m recstudy.report

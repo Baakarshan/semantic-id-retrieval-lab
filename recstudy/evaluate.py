@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 from .data import Corpus,fingerprint,read,stage,write
 from .search import Trie,tree_scores
-from .train import directory,initialize,rank,world,setup,sync
+from .train import directory,initialize,rank,world,setup,sync,weight_digest
 
 KS=(3,5,10,50,100,200,500)
 
@@ -26,6 +26,14 @@ def evaluate(arm,seed,smoke):
     folder=directory(arm,seed,smoke)
     if (folder/"evaluation.json").exists():return
     train=read(folder/"trained.json")
+    if rank()==0:
+        identity=dict(weights_sha256=weight_digest(folder/"weights"),input_sha256=fingerprint())
+        if (identity["weights_sha256"]!=train["weights_sha256"] or identity["input_sha256"]!=train["dataset_sha256"]):
+            raise ValueError("Input catalogue or frozen checkpoint differs from the training receipt")
+        saved=folder/"evaluation-input.json"
+        if saved.exists() and read(saved)!=identity:raise ValueError("Different checkpoint in evaluation cache")
+        write(saved,identity)
+    sync()
     lm,tok=setup(folder/"weights");lm.eval()
     data=Corpus(tok);trie=Trie(data.paths,tok.eos_token_id)
     split=data.queries["test"]

@@ -1,5 +1,5 @@
 """Aggregate the frozen test panel with paired user bootstrap and seed variation."""
-import csv
+from .ledger import publish
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
@@ -59,12 +59,7 @@ def main():
                 estimates={k:dict(zip(names,interval(v,u))) for k,v in means.items()},comparisons=comparisons,
                 seed_means={k:np.asarray(v).mean(1).tolist() for k,v in values.items()},metrics=names,
                 rank_slices=shifts,runs=stats)
-    with (ex/"results_ledger.csv").open("w",newline="") as f:
-        out=csv.writer(f);out.writerow(["arm","seed","requests","train_steps","train_seconds_last_session","peak_gib",*names,"beam_hr5","beam_hr10","beam_hr20","beam_ndcg5","beam_ndcg10","beam_ndcg20","cc"])
-        for name,group in stats.items():
-            for s,row in enumerate(group):
-                t=row["training"];b=row["beam50"]
-                out.writerow([name,t["seed"],row["n"],t["steps"],t["wall_seconds_session"],t["peak_gib"],*result["seed_means"][name][s],*[b[k] for k in ("hr5","hr10","hr20","ndcg5","ndcg10","ndcg20")],row["cc"]])
+    publish()
     from scripts.plot_recall import plots
     plots(result)
     report=["# 语义离散化与强化学习召回保真","",
