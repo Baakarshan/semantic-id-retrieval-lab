@@ -1,0 +1,95 @@
+"""Score disjoint user requests per GPU and validate coverage before publishing aggregates."""
+import argparse
+import os
+from pathlib import Path
+import time
+import numpy as np
+import torch
+import torch.distributed as dist
+from .data import Corpus,fingerprint,read,stage,write
+from .search import Trie,tree_scores
+from .train import directory,initialize,rank,world,setup,sync
+
+KS=(3,5,10,50,100,200,500)
+
+def score_row(lm,trie,prompt,target,chunk):
+    scores=tree_scores(lm,trie,prompt,chunk=chunk)
+    ids=np.arange(len(scores))
+    position=int(1+(scores>scores[target]).sum()+((scores==scores[target])&(ids<target)).sum())
+    beam=tree_scores(lm,trie,prompt,width=50)
+    bpos=np.flatnonzero(beam==target)
+    cc=int(((beam<0)|(beam>=len(ids))).sum()+len(beam)-len(set(beam)))
+    return position, int(1+bpos[0]) if len(bpos) else len(scores)+1, cc
+
+@torch.inference_mode()
+def evaluate(arm,seed,smoke):
+    folder=directory(arm,seed,smoke)
+    if (folder/"evaluation.json").exists():return
+    train=read(folder/"trained.json")
+    lm,tok=setup(folder/"weights");lm.eval()
+    data=Corpus(tok);trie=Trie(data.paths,tok.eos_token_id)
+    split=data.queries["test"]
+    if smoke:split=split[:min(4,len(split))]
+    # Tune parent-node chunking only on native validation requests. All catalogue items must retain their ranks.
+    tune=folder/f"chunk-{rank()}.json"
+    if tune.exists():chunk=read(tune)["chosen"]
+    else:
+        sample=data.queries["valid"][0];p=data.prompt(sample);rates={};gold=None
+        for size in (32,64,128):
+            torch.cuda.synchronize();t=time.monotonic()
+            try:
+                scores=tree_scores(lm,trie,p,chunk=size)
+                time_spent=time.monotonic()-t
+                order=np.argsort(-scores,kind="stable")
+                if gold is None:gold=order
+                rates[size]=dict(seconds=time_spent,rank_match=bool(np.array_equal(order,gold)))
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache();continue
+        chosen=[k for k in rates if rates[k]["rank_match"]]
+        if not chosen:raise RuntimeError("No viable exact inference chunk size")
+        chunk=min(chosen,key=lambda k:rates[k]["seconds"])
+        write(tune,dict(chosen=chunk,trials=rates))
+    parts=folder/"requests";parts.mkdir(exist_ok=True)
+    total=len(split);begin=time.monotonic();processed=0
+    for i in range(rank(),total,world()):
+        dest=parts/f"{i:07d}.json"
+        row=split[i]
+        if not dest.is_file():
+            prompt=data.prompt(row)
+            while True:
+                try:
+                    pos,bpos,cc=score_row(lm,trie,prompt,row["item"],chunk)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if chunk<=1:raise
+                    chunk=max(1,chunk//2);torch.cuda.empty_cache()
+            write(dest,dict(request=i,user=row["user"],target=row["item"],rank=pos,beam_rank=bpos,cc=cc))
+            processed+=1
+        if i%max(1,10*world())==rank():
+            stage(f"{arm} {seed} {'smoke' if smoke else 'test'} exact + beam50",len(list(parts.glob("*.json"))),total,
+                  rank0_new_requests_per_s=processed/max(1e-8,time.monotonic()-begin))
+    sync()
+    if rank()==0:
+        scores=[]
+        if len(list(parts.glob("*.json")))!=total:raise ValueError("Shard coverage mismatch")
+        for i,q in enumerate(split):
+            r=read(parts/f"{i:07d}.json")
+            if (r["request"],r["user"],r["target"])!=(i,q["user"],q["item"]):raise ValueError("Request identity mismatch")
+            scores.append(r)
+        pos=np.asarray([v["rank"] for v in scores]);bp=np.asarray([v["beam_rank"] for v in scores])
+        def ndcg(x,k):return float(np.mean((x<=k)/np.log2(x+1)))
+        result=dict(n=total,users=len(set(x["user"] for x in scores)),cc=sum(x["cc"] for x in scores),
+             exact={**{f"hit{k}":float(np.mean(pos<=k)) for k in KS},"ndcg10":ndcg(pos,10)},
+             beam50={**{f"hr{k}":float(np.mean(bp<=k)) for k in (5,10,20)},
+                     **{f"ndcg{k}":ndcg(bp,k) for k in (5,10,20)}},
+             training=train,full_catalogue=len(data.paths),input_sha256=fingerprint(),complete=True)
+        if result["cc"]!=0:raise ValueError("Illegal decoded catalogue item")
+        write(folder/"evaluation.json",result)
+    sync()
+
+if __name__=="__main__":
+    ap=argparse.ArgumentParser();ap.add_argument("arm");ap.add_argument("seed",type=int);ap.add_argument("--smoke",action="store_true")
+    a=ap.parse_args();initialize()
+    try:evaluate(a.arm,a.seed,a.smoke)
+    finally:
+        if world()>1:dist.destroy_process_group()
