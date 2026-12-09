@@ -67,8 +67,8 @@ class QueryCorpus:
         if len(set(map(tuple, self.paths))) != len(raw):
             raise ValueError("SID is not an injective catalogue index")
         tokens = tokenizer(self.names, add_special_tokens=False)["input_ids"]
-        if tokens != self.paths or any(len(p) != 4 for p in tokens):
-            raise ValueError("The extended tokenizer must recover every four-token SID")
+        if tokens != self.paths or any(len(p) not in (3, 4) for p in tokens):
+            raise ValueError("The tokenizer must recover three code positions and any collision suffix")
         self.items = rows(DATA / "items.jsonl")
         if [r["item"] for r in self.items] != list(range(len(raw))):
             raise ValueError("SASRec and language-model catalogue IDs are not aligned")

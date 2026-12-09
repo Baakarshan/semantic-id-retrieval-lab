@@ -100,14 +100,17 @@ def loss_for_group(engine, reference, corpus, idx, arm, cf, pool, prompt):
                   else cf.score(arm, idx, pool))
         advantage = (reward - reward.mean()) / (reward.std(unbiased=False) + 1e-6)
     logp, sizes = engine(examples)
-    if spans != sizes or len(set(sizes)) != 1:
-        raise ValueError("Four-token SIDs plus EOS must share the same length")
-    logp, ref = logp.view(len(pool), -1), ref.view(len(pool), -1)
+    if spans != sizes or sizes != [len(path) + 1 for _, path in examples]:
+        raise ValueError("Policy and reference must score the same SID and EOS positions")
+    lengths = torch.tensor(sizes, device=logp.device)
+    # Each completion has equal weight, including those with an extra collision token.
+    token_advantage = advantage.repeat_interleave(lengths, output_size=logp.numel())
+    token_weight = lengths.reciprocal().repeat_interleave(lengths, output_size=logp.numel())
     # One optimizer update from each freshly generated beam, so the old ratio is one.
     ratio = (logp - logp.detach()).exp()
     delta = ref - logp
     kl = delta.exp() - delta - 1
-    loss = (-ratio * advantage[:, None] + .001 * kl).mean()
+    loss = ((-ratio * token_advantage + .001 * kl) * token_weight).sum() / len(pool)
     fingerprint = hashlib.sha256(np.asarray(pool, dtype="<i8").tobytes()).hexdigest()
     return loss, fingerprint
 

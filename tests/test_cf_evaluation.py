@@ -10,12 +10,15 @@ from recstudy.search import Trie,tree_scores
 
 
 @pytest.mark.parametrize('width',[16,20])
-def test_padded_beam_matches_independent_reference(width):
+@pytest.mark.parametrize('mixed_depth',[False,True])
+def test_padded_beam_matches_independent_reference(width,mixed_depth):
     torch.manual_seed(11)
     config=Qwen2Config(vocab_size=72,hidden_size=32,intermediate_size=48,num_hidden_layers=2,
                        num_attention_heads=4,num_key_value_heads=2,pad_token_id=0,eos_token_id=1)
     lm=Qwen2ForCausalLM(config).eval()
     paths=[[12+i,46+j,49,50] for i in range(24) for j in range(2)]
+    if mixed_depth:
+        paths=[path[:-1] if i % 3 else path for i,path in enumerate(paths)]
     trie=Trie(paths,1)
     prompts=[[3,4,5],[7,8,9,4,5],[5],[3,4,5]]
     expected=[tree_scores(lm,trie,p,width=width).tolist() for p in prompts]

@@ -31,20 +31,24 @@ class BatchedBeam:
         self.pad = pad
         self.device = device
         self.tables = []
-        if len({len(path) for path in trie.paths}) != 1 or not 1 <= width <= len(trie.paths):
-            raise ValueError('Expected fixed-depth disambiguated SIDs and a supported beam width')
+        if not 1 <= width <= len(trie.paths):
+            raise ValueError('Beam width exceeds the catalogue')
         current = [0]
         for _ in range(trie.max_depth):
             degree = max(len(trie.edges[node]) for node in current)
             tokens = torch.zeros((len(current), degree), dtype=torch.long)
             children = torch.full_like(tokens, -1)
+            carry = torch.full((len(current),), -1, dtype=torch.long)
             following = []
             for j, node in enumerate(current):
+                if node in trie.item:
+                    carry[j] = len(following)
+                    following.append(node)
                 for k, (token, child) in enumerate(trie.edges[node].items()):
                     tokens[j, k] = token
                     children[j, k] = len(following)
                     following.append(child)
-            self.tables.append((tokens.to(device), children.to(device)))
+            self.tables.append((tokens.to(device), children.to(device), carry.to(device)))
             current = following
         self.items = torch.tensor([trie.item[node] for node in current], device=device)
 
@@ -60,29 +64,37 @@ class BatchedBeam:
                     use_cache=True, logits_to_keep=1)
         nodes = torch.zeros((batch, 1), dtype=torch.long, device=self.device)
         scores = torch.zeros_like(nodes, dtype=torch.float32)
-        for depth, (tokens, children) in enumerate(self.tables):
+        for depth, (tokens, children, carry) in enumerate(self.tables):
             frontier = nodes.shape[1]
             local_tokens = tokens[nodes]
             next_nodes = children[nodes]
             lp = result.logits[:, -1].float().log_softmax(-1)
             edge_lp = lp.gather(1, local_tokens.flatten(0, 1)).reshape(local_tokens.shape)
             choices = (scores[:, :, None]+edge_lp).masked_fill(next_nodes < 0, -torch.inf)
-            choices = choices.flatten(1)
+            # Finished shorter SIDs compete at their existing score, after live edges on ties.
+            new_edges = choices.shape[1] * choices.shape[2]
+            carried = carry[nodes]
+            choices = torch.cat((choices.flatten(1), scores.masked_fill(carried < 0, -torch.inf)), 1)
             keep = choices.argsort(descending=True, stable=True)[:, :self.width]
             scores = choices.gather(1, keep)
-            nodes = next_nodes.flatten(1).gather(1, keep)
+            nodes = torch.cat((next_nodes.flatten(1), carried), 1).gather(1, keep)
             if depth+1 == len(self.tables):
                 if not torch.isfinite(scores).all() or (nodes < 0).any():
                     raise ValueError('Incomplete beam or nonfinite score')
-                return self.items[nodes].tolist()
-            parent = keep // tokens.shape[1] + torch.arange(batch, device=self.device)[:, None] * frontier
+                items = self.items[nodes]
+                by_item = items.argsort(stable=True)
+                by_score = scores.gather(1, by_item).argsort(descending=True, stable=True)
+                return items.gather(1, by_item.gather(1, by_score)).tolist()
+            parent = torch.where(keep < new_edges, keep // tokens.shape[1], keep-new_edges)
+            parent += torch.arange(batch, device=self.device)[:, None] * frontier
             parent = parent.flatten()
             cache = result.past_key_values
             cache.reorder_cache(parent)
             mask = mask.index_select(0, parent)
             position = mask.long().sum(1, keepdim=True)
             mask = torch.cat([mask, torch.ones_like(mask[:, :1])], 1)
-            ids = local_tokens.flatten(1).gather(1, keep).reshape(-1, 1)
+            padded = torch.full_like(carried, self.pad)
+            ids = torch.cat((local_tokens.flatten(1), padded), 1).gather(1, keep).reshape(-1, 1)
             del result, lp
             result = lm(input_ids=ids, attention_mask=mask, position_ids=position,
                         past_key_values=cache, use_cache=True, logits_to_keep=1)
