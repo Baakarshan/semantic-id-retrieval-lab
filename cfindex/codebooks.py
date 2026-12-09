@@ -91,8 +91,8 @@ class ResidualEncoder(nn.Module):
 def neural(data, fit, val, folder, signature, arm):
     from models.rqvae import RQVAE
 
-    torch.manual_seed(42)
-    np.random.seed(42)
+    torch.manual_seed(2024)
+    np.random.seed(2024)
     device = torch.device("cuda")
     plus = arm == "rqkmeans_plus"
     width = data.shape[1]
@@ -124,6 +124,7 @@ def neural(data, fit, val, folder, signature, arm):
     )
     checkpoint = folder / "resume.pt"
     best = 1e30
+    best_collisions = len(val)
     best_epoch = 0
     start = 0
     # A physical epoch is one complete pass over the training item split.
@@ -138,13 +139,19 @@ def neural(data, fit, val, folder, signature, arm):
         for layer in model.rq.vq_layers:
             layer.initted = True
         start, best, best_epoch = state["epoch"], state["best"], state["best_epoch"]
+        best_collisions = state["best_collisions"]
         del state
+    batches_per_epoch = (len(fit) + batch_size - 1) // batch_size
     for epoch in range(start + 1, max_epochs + 1):
         if epoch - 1 - best_epoch >= 100:
             break
         model.train()
-        ordered = np.random.default_rng(42 + epoch).permutation(fit)
+        ordered = np.random.default_rng(2024 + epoch).permutation(fit)
         for off in range(0, len(ordered), batch_size):
+            step = (epoch - 1) * batches_per_epoch + off // batch_size
+            optimizer.param_groups[0]["lr"] = (1e-4 if plus else 1e-3) * min(
+                1.0, step / (50 * batches_per_epoch)
+            )
             x = values[ordered[off : off + batch_size]]
             optimizer.zero_grad(set_to_none=True)
             out, penalty, _ = model(x)
@@ -153,15 +160,20 @@ def neural(data, fit, val, folder, signature, arm):
                 raise FloatingPointError("Nonfinite RQ training")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
-                model.parameters(), 10.0, error_if_nonfinite=True
+                model.parameters(), 1.0, error_if_nonfinite=True
             )
             optimizer.step()
         if epoch % 10 == 0 or epoch == 1:
             model.eval()
             with torch.no_grad():
                 x = values[val]
-                val_mse = float((model(x, use_sk=False)[0] - x).square().mean())
-            if val_mse < best * (1 - 1e-5):
+                predicted, _, codes = model(x, use_sk=False)
+                val_mse = float((predicted - x).square().mean())
+                collisions = len(val) - len(torch.unique(codes, dim=0))
+            if collisions < best_collisions or (
+                collisions == best_collisions and val_mse < best * (1 - 1e-5)
+            ):
+                best_collisions = collisions
                 best, best_epoch = val_mse, epoch
                 save_binary(
                     folder / "best.pt", lambda f: torch.save(model.state_dict(), f)
@@ -175,6 +187,7 @@ def neural(data, fit, val, folder, signature, arm):
                         signature=signature,
                         epoch=epoch,
                         best=best,
+                        best_collisions=best_collisions,
                         best_epoch=best_epoch,
                     ),
                     f,
@@ -205,6 +218,11 @@ def neural(data, fit, val, folder, signature, arm):
         dict(
             reconstruction="official_decoder",
             validation_mse=best,
+            validation_collisions=best_collisions,
+            selection="fewest held-out triple collisions, then minimum held-out reconstruction MSE",
+            seed=2024,
+            warmup_epochs=50,
+            gradient_clip=1.0,
             best_epoch=best_epoch,
             fit_items=len(fit),
             validation_items=len(val),
