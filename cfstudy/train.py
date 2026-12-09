@@ -52,13 +52,45 @@ def permutation(seed, count):
     return np.random.default_rng(seed).permutation(count)
 
 
-def loss_for_group(engine, reference, corpus, trie, idx, arm, cf):
-    row = corpus.queries["train"][idx]
-    prompt = corpus.prompt(row)
-    lm = engine.module.lm
+def rollout_runner(lm, corpus, trie, maximum, path, rank):
+    """Choose the fastest rank-identical decode on real validation prompts."""
+    from cfstudy.evaluation import BatchedBeam
+    prompts = [corpus.prompt(r) for r in corpus.queries["valid"][:min(8, maximum * 2)]]
+    beam = BatchedBeam(trie, lm.device, corpus.tok.eos_token_id, width=16)
+    def decode(items, size):
+        if size == 0:
+            return [tree_scores(lm,trie,p,width=16).tolist() for p in items]
+        return [result for i in range(0,len(items),size) for result in beam(lm,items[i:i+size])]
+    trials = []
+    reference = None
     lm.eval()
-    pool = tree_scores(lm, trie, prompt, width=16)
-    lm.train()
+    for size in (0,1,2,4,8):
+        if size > maximum: break
+        try:
+            decode(prompts[:1],size)
+            torch.cuda.synchronize()
+            start=time.monotonic()
+            outputs=decode(prompts,size)
+            torch.cuda.synchronize()
+            elapsed=time.monotonic()-start
+            if size == 0: reference = outputs
+            trials.append(dict(batch=size, seconds=elapsed, match=outputs==reference))
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            trials.append(dict(batch=size, seconds=None, match=False))
+    viable=[trial for trial in trials if trial["match"]]
+    if not viable: raise RuntimeError("Neither the reference nor vectorized constrained rollout fits")
+    chosen=min(viable,key=lambda t:t["seconds"])["batch"]
+    write(path/f"rollout-rank-{rank}.json",dict(trials=trials, batch=chosen, validation_rows=len(prompts)))
+    def selected(items):
+        lm.eval()
+        try: return decode(items,chosen)
+        finally: lm.train()
+    return selected
+
+
+def loss_for_group(engine, reference, corpus, idx, arm, cf, pool, prompt):
+    row = corpus.queries["train"][idx]
     if len(pool) != 16 or len(set(pool)) != 16 or any(i < 0 or i >= len(corpus.paths) for i in pool):
         raise ValueError("Invalid or duplicate rollout")
     examples = [(prompt, corpus.paths[i]) for i in pool]
@@ -125,6 +157,14 @@ def run(arm, seed, smoke, rank, world):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     name = codebook(arm)
+    upstream = read("experiments/upstream-gate.json")
+    if not upstream["passed"] or digest(sid_path(name)) != upstream["arms"][name]["sid_sha256"]:
+        raise ValueError("Verified codebook topology and SID roundtrip are required")
+    if not smoke:
+        from cfstudy.acceptance import verify
+        if rank == 0:
+            verify()
+        dist.barrier()
     source = BASE if sft else run_dir("sft-balanced", 42, smoke) / "weights"
     tok = prepare_tokenizer(source, name)
     keys = data_key()
@@ -181,6 +221,7 @@ def run(arm, seed, smoke, rank, world):
     engine, _, _, _ = deepspeed.initialize(model=policy, optimizer=optimizer, config=ds)
     reference = None if sft else Policy(load_model(source, tok, False), tok.eos_token_id)
     trie = Trie(corpus.paths, tok.eos_token_id)
+    decode = None if sft else rollout_runner(lm,corpus,trie,batch//world,path,rank)
     engine.train()
     runtime = dict(signature=signature,world=world,step=0,validation=[],best=1e30,stale=0,
                    trace=[],session_seconds=0.)
@@ -203,6 +244,10 @@ def run(arm, seed, smoke, rank, world):
             for group in engine.optimizer.param_groups:
                 group["lr"] = lr * .5 * (1 + math.cos(math.pi * step / steps))
         trace_candidates = []
+        if not sft:
+            local_ids = ids[rank::world]
+            local_prompts = [corpus.prompt(corpus.queries["train"][int(i)]) for i in local_ids]
+            pools = decode(local_prompts)
         for j in range(accum):
             part = ids[(j*world+rank)*micro:(j*world+rank+1)*micro]
             if sft:
@@ -211,7 +256,7 @@ def run(arm, seed, smoke, rank, world):
                 loss = -logp.sum() * (world * accum / denom) * int(len(part) > 0)
             else:
                 idx = int(part[0])
-                loss, candidate_hash = loss_for_group(engine,reference,corpus,trie,idx,arm,cf)
+                loss, candidate_hash = loss_for_group(engine,reference,corpus,idx,arm,cf,pools[j],local_prompts[j])
                 trace_candidates.append(candidate_hash)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"{arm} non-finite objective at step {step}")
