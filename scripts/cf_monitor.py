@@ -86,7 +86,13 @@ def show():
         if rec and q not in complete:
             progress('  '+q,rec.get('done',0),rec.get('total',1),info=rec.get('stage',''))
     g=read('experiments/upstream-gate.json')
-    if g: print('  语义门禁', '通过' if g.get('passed') else '未通过',g.get('checks',''))
+    if g:
+        checks=g['checks']
+        ok=sum(v['passed'] for v in checks.values())
+        print(f'  语义门禁 {ok}/{len(checks)} 路通过 · 首层活跃数、前缀数、语义顺序、商品回查')
+        for name,row in checks.items():
+            if not row['passed']:
+                print('    '+name+' 未通过',', '.join(k for k,v in row['checks'].items() if not v))
     acceptance=read('experiments/cf/acceptance.json')
     if acceptance.get('passed'):
         print('  百步校验通过 · 两种子轨迹已比对 · CC =',acceptance['CC'])
@@ -96,7 +102,9 @@ def show():
     for name in ('sft-balanced-42','raw-42','raw-43'):
         p=Path('work/cf/smoke',name)
         r=read(p/'progress.json')
-        progress('冒烟 '+name,100 if (p/'trained.json').exists() else r.get('done',0),100,'步')
+        rate=r.get('updates_per_second')
+        detail=f'{rate:.2f} 步/秒' if rate else ''
+        progress('冒烟 '+name,100 if (p/'trained.json').exists() else r.get('done',0),100,'步',detail)
     for arm,seed in RUNS:
         name=f'{arm}-{seed}'
         p=Path('work/cf/runs',name)
