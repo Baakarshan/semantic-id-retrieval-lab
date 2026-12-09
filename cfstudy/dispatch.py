@@ -49,7 +49,7 @@ def plan(cards):
     gate=add('index-gate',module('cfindex.codebooks','gate'),'experiments/upstream-gate.json',books)
     def training(arm,seed,smoke,parents,n):
         key=('smoke-' if smoke else 'train-')+f'{arm}-{seed}'
-        args=['-u','-m','torch.distributed.run','--standalone',f'--nproc-per-node={n}','--module','cfstudy.train',arm,str(seed)]
+        args=['-u','-m','torch.distributed.run','--nnodes=1','--master-addr=127.0.0.1',f'--master-port={29600+len(tasks)}',f'--nproc-per-node={n}','--module','cfstudy.train',arm,str(seed)]
         if smoke: args.append('--smoke')
         return add(key,args,STATE/('smoke' if smoke else 'runs')/f'{arm}-{seed}'/'trained.json',parents,n)
     smoke=training('sft-balanced',42,True,[gate],min(cards,2))
