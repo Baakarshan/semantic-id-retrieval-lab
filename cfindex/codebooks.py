@@ -88,7 +88,7 @@ class ResidualEncoder(nn.Module):
         return x + self.mlp(x)
 
 
-def neural(data, train, folder, signature, arm):
+def neural(data, fit, val, folder, signature, arm):
     from models.rqvae import RQVAE
 
     torch.manual_seed(42)
@@ -119,8 +119,6 @@ def neural(data, train, folder, signature, arm):
                 layer.embedding.weight.copy_(torch.from_numpy(warm[f"codebook_{i}"]))
                 layer.initted = True
     values = torch.from_numpy(data).to(device)
-    ids = np.random.default_rng(42).permutation(train)
-    val, fit = ids[: min(512, len(ids) // 10)], ids[min(512, len(ids) // 10) :]
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=1e-4 if plus else 1e-3, weight_decay=0
     )
@@ -246,12 +244,14 @@ def train_arm(arm):
         if m["signature"] != signature or m["sid_sha256"] != sha(folder / "sid.json"):
             raise ValueError("Stale SID receipt")
         return
+    ids = np.random.default_rng(42).permutation(train)
+    val, fit = ids[: min(512, len(ids) // 10)], ids[min(512, len(ids) // 10) :]
     progress(folder, arm, 0, 3 if arm == "balanced" else 1)
     if arm == "balanced":
         with threadpool_limits(
             limits=max(1, min(8, len(os.sched_getaffinity(0)) // 3))
         ):
-            codes, mse, info = balanced(data, train, folder, signature)
+            codes, mse, info = balanced(data, fit, folder, signature)
     elif arm == "flash":
         from flash_sid.simhash import SimHashTokenizer
 
@@ -263,7 +263,7 @@ def train_arm(arm):
         mse = None
         info = dict(reconstruction="not_defined_for_binary_hash")
     else:
-        codes, mse, info = neural(data, train, folder, signature, arm)
+        codes, mse, info = neural(data, fit, val, folder, signature, arm)
     if codes.shape != (len(data), 3) or codes.min() < 0 or codes.max() >= 256:
         raise ValueError("Invalid codebook shape")
     paths, _ = canonical_paths(codes)
@@ -278,6 +278,8 @@ def train_arm(arm):
         mse=mse,
         shared_reconstruction=additive_reconstruction(data, codes, train),
         items=len(data),
+        quantizer_fit_sha256=hashlib.sha256(fit.tobytes()).hexdigest(),
+        quantizer_validation_sha256=hashlib.sha256(val.tobytes()).hexdigest(),
         **diagnostics(data, codes, paths),
         **info,
     )
