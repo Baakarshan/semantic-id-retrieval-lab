@@ -153,6 +153,7 @@ def signature(checkpoint, receipt, quantizer, arm, seed, shards):
 
 def evaluate(args):
     from cfstudy.protocol import QueryCorpus
+    from cfstudy.eval_prompts import prompt_cache
     quantizer = 'rqvae' if args.arm == 'sft-rqvae' else 'balanced'
     if args.quantizer and args.quantizer != quantizer:
         raise ValueError('Arm and quantizer disagree')
@@ -181,6 +182,7 @@ def evaluate(args):
         device = lm.device
         beam = BatchedBeam(trie, device, tok.eos_token_id)
         test = corpus.queries['test']
+        test_prompts = prompt_cache(corpus, 'test')
         indices = list(range(args.shard, len(test), args.shards))
         policy_path = dest/'policy.json'
         if policy_path.exists():
@@ -201,7 +203,7 @@ def evaluate(args):
             output = []
             while len(output) < len(ids):
                 chunk = ids[len(output):len(output)+max(1,batch)]
-                prompts = [corpus.prompt(test[i]) for i in chunk]
+                prompts = [test_prompts[i][0] for i in chunk]
                 try:
                     rankings = beam(lm, prompts) if batch else [tree_scores(lm,trie,prompts[0],width=WIDTH).tolist()]
                 except torch.cuda.OutOfMemoryError:
