@@ -1,11 +1,13 @@
 """Verify all evaluation shards and publish paired user-cluster estimates."""
 import argparse
+import fcntl
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import math
 import multiprocessing
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -120,21 +122,52 @@ class Predictions:
                          (first>0).sum(),(exposure>0).mean(),gini(exposure)])
 
 
+def user_counts(nusers, replicate):
+    rng = np.random.default_rng(np.random.SeedSequence([20261209, int(replicate)]))
+    return np.bincount(rng.integers(nusers,size=nusers), minlength=nusers)
+
+
+def cached_array(path, build):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a') as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if not path.exists():
+            array = build()
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                np.save(f, array, allow_pickle=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name, path)
+    return np.load(path, mmap_mode='r', allow_pickle=False)
+
+
+def draw_table(users, reps):
+    _, inverse = np.unique(users, return_inverse=True)
+    nusers = int(inverse.max()) + 1
+    source = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    path = Path('work/cf/bootstrap/draws') / f'{source}-{nusers}-{reps}.npy'
+    def build():
+        table = np.empty((reps,nusers), dtype=np.min_scalar_type(nusers))
+        for r in range(reps):
+            table[r] = user_counts(nusers,r)
+        return table
+    return cached_array(path, build)
+
+
 def bootstrap_chunk(replicates):
-    users, nusers, panels = _WORKSPACE
+    users, nusers, panels, draws = _WORKSPACE
     output = np.empty((len(replicates),len(panels),len(METRICS)))
     for idx,r in enumerate(replicates):
-        gen = np.random.default_rng(np.random.SeedSequence([20261209,int(r)]))
-        counts = np.bincount(gen.integers(nusers,size=nusers), minlength=nusers)
+        counts = user_counts(nusers, r) if draws is None else draws[r]
         weights = counts[users]
         output[idx] = [panel.metrics(weights) for panel in panels]
     return output
 
 
-def bootstrap(panels, users, nrep, workers):
+def bootstrap(panels, users, nrep, workers, draws=None):
     global _WORKSPACE
     _, inverse = np.unique(users,return_inverse=True)
-    _WORKSPACE = inverse,int(inverse.max()+1),panels
+    _WORKSPACE = inverse,int(inverse.max()+1),panels,draws
     batches = [a for a in np.array_split(np.arange(nrep),workers*2) if len(a)]
     try:
         if workers == 1:
@@ -160,7 +193,7 @@ def estimates(point, samples):
     return result
 
 
-def summarize(shards, reps, workers):
+def report_inputs():
     queries = rows('work/data/test.jsonl')
     items = rows('work/data/items.jsonl')
     nitems = len(items)
@@ -169,13 +202,37 @@ def summarize(shards, reps, workers):
     if len(freq)!=nitems or targets.min()<0 or targets.max()>=nitems:
         raise ValueError('Out-of-range train or test targets')
     buckets = percentile_bin(freq)[targets]
+    return queries, nitems, targets, buckets
+
+
+def panel_samples(key, panel, users, draws, workers):
+    fingerprint = hashlib.sha256(Path(draws.filename).name.encode())
+    for array in (panel.ranking,panel.targets,panel.buckets,np.unique(users,return_inverse=True)[1]):
+        fingerprint.update(np.ascontiguousarray(array).tobytes())
+    fingerprint.update(str(panel.nitems).encode())
+    path = Path('work/cf/bootstrap/panels') / key / (fingerprint.hexdigest()+'.npy')
+    return cached_array(path, lambda: bootstrap([panel],users,len(draws),workers,draws)[:,0])
+
+
+def prepare_panel(arm,seed,shards,reps,workers):
+    queries,nitems,targets,buckets = report_inputs()
+    users = [q['user'] for q in queries]
+    ranking,_ = load_panel(arm,seed,queries,nitems,shards)
+    panel = Predictions(ranking,targets,buckets,nitems)
+    panel_samples(f'{arm}-{seed}',panel,users,draw_table(users,reps),workers)
+
+
+def summarize(shards, reps, workers):
+    queries,nitems,targets,buckets = report_inputs()
     panels, input_hashes = [], {}
     for arm,seed in KEYS:
         ranking, identity = load_panel(arm,seed,queries,nitems,shards)
         panels.append(Predictions(ranking,targets,buckets,nitems))
         input_hashes[f'{arm}-{seed}'] = identity
     users = [q['user'] for q in queries]
-    samples = bootstrap(panels,users,reps,workers)
+    draws = draw_table(users,reps)
+    samples = np.stack([panel_samples(f'{arm}-{seed}',panel,users,draws,workers)
+                        for (arm,seed),panel in zip(KEYS,panels,strict=True)],axis=1)
     point = np.array([p.metrics(np.ones(len(queries),int)) for p in panels])
     counts = np.bincount(buckets,minlength=5)
     upstream = read('experiments/upstream-gate.json')
@@ -286,10 +343,22 @@ if __name__ == '__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('--shards',type=int,default=1)
     parser.add_argument('--replicates',type=int,default=2000)
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument('--prepare-draws',action='store_true')
+    modes.add_argument('--prepare-panel',nargs=2,metavar=('ARM','SEED'))
     parser.add_argument('--workers',type=int,default=min(8,len(os.sched_getaffinity(0))) if hasattr(os,'sched_getaffinity') else 1)
     args=parser.parse_args()
     if min(args.workers,args.shards,args.replicates)<=0:
         parser.error('counts must be positive')
+    if args.prepare_draws:
+        table=draw_table([q['user'] for q in rows('work/data/test.jsonl')],args.replicates)
+        print('Prepared user counts:',table.shape,'bytes:',table.nbytes)
+        raise SystemExit(0)
+    if args.prepare_panel:
+        arm,seed=args.prepare_panel
+        os.nice(10)
+        prepare_panel(arm,int(seed),args.shards,args.replicates,args.workers)
+        raise SystemExit(0)
     summary=summarize(args.shards,args.replicates,args.workers)
     write(ROOT/'summary.json',summary)
     from .figures import render

@@ -3,6 +3,9 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -223,6 +226,17 @@ def evaluate(args):
                                    shards=args.shards, completed=time.time()))
 
 
+def start_panel_statistics(args):
+    run = f'{args.arm}-{args.seed}'
+    if not all((CACHE/run/f'shard-{i:03d}'/'done.json').is_file() for i in range(args.shards)):
+        return
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1')
+    with (CACHE/run/'statistics.log').open('a') as log:
+        subprocess.Popen([sys.executable,'-m','cfstudy.report','--prepare-panel',args.arm,str(args.seed),
+                          '--shards',str(args.shards),'--workers',str(min(12,len(os.sched_getaffinity(0))))],
+                         env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
 if __name__ == '__main__':
     cli = argparse.ArgumentParser()
     cli.add_argument('--arm', choices=ARMS, required=True)
@@ -232,4 +246,6 @@ if __name__ == '__main__':
     cli.add_argument('--max-batch', type=int, default=16)
     cli.add_argument('--quantizer', choices=('balanced','rqvae'))
     cli.add_argument('--checkpoint', type=Path)
-    evaluate(cli.parse_args())
+    args = cli.parse_args()
+    evaluate(args)
+    start_panel_statistics(args)

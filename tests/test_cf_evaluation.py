@@ -83,3 +83,17 @@ def test_full_report_from_disjoint_blocks(tmp_path,monkeypatch):
     markdown(result)
     assert len(list(Path('figures/cf-exposure').glob('*')))==9
     assert Path('docs/协同奖励曝光去偏_技术报告.md').stat().st_size>1000
+
+
+def test_cached_panel_replicates_equal_joint_draws(tmp_path,monkeypatch):
+    from cfstudy.report import draw_table, panel_samples
+    monkeypatch.chdir(tmp_path)
+    users=[3,3,7]
+    ranked=np.array([list(range(10)),list(range(2,12)),list(range(2,12))])
+    panels=[Predictions(r,np.array([0,4,1]),np.array([0,2,3]),20)
+            for r in (ranked,ranked[:,::-1])]
+    reference=bootstrap(panels,users,32,1)
+    draws=draw_table(users,32)
+    separate=[panel_samples('same-key',p,users,draws,2) for p in panels]
+    np.testing.assert_array_equal(reference,np.stack(separate,axis=1))
+    np.testing.assert_array_equal(panel_samples('same-key',panels[0],users,draws,1),reference[:,0])

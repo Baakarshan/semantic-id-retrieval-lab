@@ -42,7 +42,7 @@ def hardware():
     b=cpu()
     busy=100*(1-(b[1]-a[1])/max(1,b[0]-a[0]))
     mem={k:int(v.split()[0]) for k,v in (r.split(':') for r in Path('/proc/meminfo').read_text().splitlines())}
-    print(f'  CPU {busy:5.1f}% · {len(os.sched_getaffinity(0))} 个可用核     内存 {(mem["MemTotal"]-mem["MemAvailable"])/1048576:.1f}/{mem["MemTotal"]/1048576:.1f} GiB')
+    print(f'  CPU {busy:5.1f}% · {len(os.sched_getaffinity(0))} 个可用核     可用内存 {mem["MemAvailable"]/1048576:.1f}/{mem["MemTotal"]/1048576:.1f} GiB · 文件缓存 {mem["Cached"]/1048576:.1f} GiB')
     usage=read('work/cf/telemetry.json')
     samples=[s for s in usage.get('samples',[]) if s['t']>=time.time()-300]
     for line in result.stdout.splitlines():
@@ -124,6 +124,9 @@ def show():
     if queue.get('active') and all(task['id']=='index-balanced' for task in queue['active']):
         print('  均衡聚类正在 CPU 求解容量约束。下一路码本和训练等待其输出。')
     print('  技术报告', '已生成' if Path('experiments/cf-exposure/summary.json').is_file() else '待生成')
+    draws=any(Path('work/cf/bootstrap/draws').glob('*.npy'))
+    panels=sum(bool(list((Path('work/cf/bootstrap/panels')/f'{arm}-{seed}').glob('*.npy'))) for arm,seed in RUNS)
+    progress('CPU 统计',panels,len(RUNS),'模型', '2,000 轮分组抽样已备妥，按模型评测完成顺序计算' if draws else '等待分组抽样')
     for k in ('error','reason'):
         if queue.get(k): print('  '+k,queue[k])
 
