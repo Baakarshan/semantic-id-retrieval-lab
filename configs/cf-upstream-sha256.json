@@ -1,0 +1,10 @@
+{
+  "rq/models/rqvae.py": "6fd4d2d19b58e93ae10d1f6cce1b3c3eb267817fc1e78c1aa999341cae60575d",
+  "rq/models/vq.py": "aa6542d4d77763fe9e5fd8b939c9f1c342945bf7a9e045b107780b0df0cb17ed",
+  "rq/models/rq.py": "ca4bd82b22cca7f186d64710b5f5fc938b7d8b7c309da86ca8b148d318814f65",
+  "rq/models/layers.py": "fc2301382fe570668adc90566e8512194107c7390039384b4dec9c65149d4976",
+  "rq/flash_sid/__init__.py": "da71bb42e2697d3472510a7b05f238cd98da427af64403ae42010b511657e428",
+  "rq/flash_sid/simhash.py": "6adb2f67d3af4b529b15b52e46c21ee4fd7801ae5304dfec86dcd181d1b568ef",
+  "rq/rqkmeans_plus.py": "00c94ee351271a91b279c0574116388c1a4377843e026931d97c46188d4dc0ec",
+  "rq/rqkmeans_constrained.py": "41b27c7c79d3a65947653d7dab526e1815e0842437c208c82afb87964d1c4d8b"
+}
