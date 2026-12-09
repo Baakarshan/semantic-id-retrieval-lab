@@ -61,6 +61,8 @@ def show():
     queue=read('work/cf/queue.json')
     print(f'项目一 · 协同奖励曝光去偏     {now} 北京时间')
     print('队列',queue.get('status','单卡部署 / 环境准备'),queue.get('message',''))
+    if queue.get('total'):
+        progress('已完成子任务',len(queue.get('done',[])),queue['total'])
     if queue.get('updated'):
         print(f'  调度心跳 {int(time.time()-queue["updated"])} 秒前')
     hardware()
@@ -85,6 +87,9 @@ def show():
             progress('  '+q,rec.get('done',0),rec.get('total',1),info=rec.get('stage',''))
     g=read('experiments/upstream-gate.json')
     if g: print('  语义门禁', '通过' if g.get('passed') else '未通过',g.get('checks',''))
+    acceptance=read('experiments/cf/acceptance.json')
+    if acceptance.get('passed'):
+        print('  百步校验通过 · 两种子轨迹已比对 · CC =',acceptance['CC'])
     cf=read('work/cf/sasrec-progress.json')
     cf_done=Path('experiments/cf/sasrec.json').is_file()
     progress('SASRec / 奖励统计',cf.get('total',1) if cf_done else cf.get('done',0),cf.get('total',1),info='已完成' if cf_done else cf.get('stage','待运行'))
@@ -105,7 +110,11 @@ def show():
         n=sum(v.get('done',0) for v in rows)
         progress(name,r.get('done',0),r.get('total',1),'步',f'训练{"已完成" if train else "中"} · 评测 {n:,}/{data.get("records",{}).get("test","?")}')
     for active in queue.get('active',[]):
-        print('  执行中',active['id'], 'GPU',active.get('cards',[]),'日志',active.get('log',''))
+        cards=active.get('cards',[])
+        device='GPU '+', '.join(map(str,cards)) if cards else 'CPU'
+        print('  执行中',active['id'], '·',device,'· 日志',active.get('log',''))
+    if queue.get('active') and all(task['id']=='index-balanced' for task in queue['active']):
+        print('  均衡聚类正在 CPU 求解容量约束。下一路码本和训练等待其输出。')
     print('  技术报告', '已生成' if Path('experiments/cf-exposure/summary.json').is_file() else '待生成')
     for k in ('error','reason'):
         if queue.get(k): print('  '+k,queue[k])
