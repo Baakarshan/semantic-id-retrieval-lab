@@ -90,19 +90,25 @@ def publish():
             raise ValueError("SID manifest disagreement")
     if len({r["embedding_signature"] for r in metrics.values()}) != 1:
         raise ValueError("Embedding mismatch")
-    main = metrics["balanced"]
-    c = main["cosine"]
-    tests = dict(
-        active=main["active_codes"][0] >= 200,
-        l12=main["unique_l12"] >= 3000,
-        semantic=all(v is not None for v in c.values())
-        and c["same_l12"] > c["l1_only"] > c["random"],
-        roundtrip=all(r["roundtrip"] for r in metrics.values()),
-    )
+    by_arm = {}
+    for arm, result in metrics.items():
+        cosine = result["cosine"]
+        checks = dict(
+            active=result["active_codes"][0] >= 200,
+            l12=result["unique_l12"] >= 3000,
+            semantic=all(value is not None for value in cosine.values())
+            and cosine["same_l12"] > cosine["l1_only"] > cosine["random"],
+            roundtrip=result["roundtrip"],
+        )
+        by_arm[arm] = dict(passed=all(checks.values()), checks=checks)
     record = dict(
-        arms=metrics, passed=all(tests.values()), checks=tests, main="balanced"
+        arms=metrics,
+        passed=all(g["passed"] for g in by_arm.values()),
+        checks=by_arm,
+        main="balanced",
+        sft_arms=["balanced", "rqvae"],
     )
     atomic("experiments/upstream-gate.json", record)
     if not record["passed"]:
-        raise RuntimeError(f"Prerequisite failed {tests}")
+        raise RuntimeError(f"Prerequisite failed {by_arm}")
     return record
